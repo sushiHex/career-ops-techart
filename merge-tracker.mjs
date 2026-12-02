@@ -385,7 +385,7 @@ function validateStatus(status) {
 // A row's identity SET (role-matcher.mjs rowIdReader), memoised for this run.
 const jobIdsForRow = rowIdReader(TRACKER_DIR);
 
-const TSV_STATUS = /^(evaluated|applied|responded|interview|offer|rejected|discarded|skip|evaluada|aplicado|respondido|entrevista|oferta|rechazado|descartado|no aplicar|cerrada|duplicado|repost|condicional|hold|monitor)/i;
+const TSV_STATUS = /^(evaluated|applied|responded|interview|offer|rejected|discarded|closed|skip|evaluada|aplicado|respondido|entrevista|oferta|rechazado|descartado|no aplicar|cerrada|duplicado|repost|condicional|hold|monitor)/i;
 
 /**
  * Parse a TSV file content into a structured addition object.

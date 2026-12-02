@@ -6086,6 +6086,17 @@ try {
     }
   }
 
+  // The reversed-column TSV check must know every canonical status, or a row of a new
+  // status (Closed, 2026-11-12) has its status and score swapped on merge (review, PR 6).
+  {
+    const src = readFileSync(join(ROOT, 'merge-tracker.mjs'), 'utf-8');
+    const rx = new RegExp(src.match(/const TSV_STATUS = \/(.*)\/i;/)[1], 'i');
+    const canon = (src.match(/const CANONICAL_STATES = \[([^\]]*)\]/)[1].match(/'([^']+)'/g) || []).map((s) => s.slice(1, -1));
+    const missing = canon.filter((s) => !rx.test(s));
+    if (canon.length && !missing.length) pass('merge-tracker TSV_STATUS recognises every canonical status');
+    else fail(`merge-tracker TSV_STATUS misses: ${missing.join(', ') || '(no canonical list found)'}`);
+  }
+
   // One 429 mid-walk used to fail NVIDIA's whole board (2026-10-20): a single retry was
   // not enough for a ~240-request walk. Throttling is retried with escalating waits; a
   // real miss is not retried at all, and an unending throttle still surfaces.
