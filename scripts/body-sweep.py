@@ -158,7 +158,8 @@ def tracker_titles(rows):
     """(company, title stem) -> tracker row number."""
     out = {}
     for r in rows:
-        out.setdefault((company_key(r.get("company", "")), stem(r.get("role", ""))),
+        # The role cell's requisition id is not part of the title.
+        out.setdefault((company_key(r.get("company", "")), stem(kit.role_without_ids(r.get("role", "")))),
                        r.get("#", "") or next(iter(r.values())))
     return out
 
@@ -368,6 +369,8 @@ def _selftest():
     check("company norm", company_key("Globex.io"), company_key("Globex"))
     tw = tracker_titles([{"#": "901", "company": "Globex.io", "role": "Agentic Intelligence - Canada"}])
     check("twin key", tw.get((company_key("Globex"), stem("Agentic Intelligence - Remote, US"))), "901")
+    tw = tracker_titles([{"#": "902", "company": "Initech", "role": "Staff AI Engineer (1234567)"}])
+    check("twin key ignores the role cell's req id", tw.get((company_key("Initech"), stem("Staff AI Engineer"))), "902")
 
     # The default floor never exceeds what the vocabulary can reach (Codex, PR 5 round 3).
     check("floor: title-only +4 vocabulary", kit.floor_for(8, [("x", 4)], []), 4)

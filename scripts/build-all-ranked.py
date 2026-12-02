@@ -32,7 +32,7 @@ def star(co):
     return _candidate.pref_mark(co, _PREFS)
 
 ACTIVE = ('Evaluated', 'Applied', 'Responded', 'Interview', 'Offer')
-SP = {'Offer': 0, 'Interview': 1, 'Responded': 2, 'Applied': 3, 'Evaluated': 4, 'Rejected': 5, 'Discarded': 6, 'SKIP': 7}
+SP = {'Offer': 0, 'Interview': 1, 'Responded': 2, 'Applied': 3, 'Rejected': 4, 'Discarded': 5, 'SKIP': 6, 'Evaluated': 7, 'Closed': 8}
 
 # normalize company names so "Google (Google Cloud)" and "Google" collapse together
 def canon(co):

@@ -30,6 +30,7 @@ Two things it does NOT do, on purpose:
 """
 import argparse
 import datetime
+import functools
 import importlib.util
 import json
 import os
@@ -44,6 +45,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from _lane import lane_score  # noqa: E402
+import _workday_gate  # noqa: E402
 
 
 def _load(mod_name, filename):
@@ -154,6 +156,18 @@ def partition_facet(body, cap, exclude=()):
     return None
 
 
+# The one door to Workday. `GATE` is set by main(); with it, every request is paced, a
+# refused host is left alone, and detail records are reused (see _workday_gate.py). It
+# resolves `_nv._req` at call time, so a selftest that swaps the transport is still obeyed.
+GATE = None
+
+
+def _cxs(url, data=None):
+    if GATE is None:
+        return _nv._req(url, data=data)
+    return GATE.request(url, data)
+
+
 def enumerate_board(base, pages=150, limit=20, quiet=False, scope=None):
     """Every posting the tenant will hand over, beyond Workday's result cap.
 
@@ -166,8 +180,8 @@ def enumerate_board(base, pages=150, limit=20, quiet=False, scope=None):
     is reported truncated, because an absent id from a short read is a false closure.
     """
     scope = dict(scope or {})
-    ok, st, first = _nv._req(base + "/jobs", data={"appliedFacets": scope, "limit": limit,
-                                                    "offset": 0, "searchText": ""})
+    ok, st, first = _cxs(base + "/jobs", data={"appliedFacets": scope, "limit": limit,
+                                               "offset": 0, "searchText": ""})
     if not ok:
         if not quiet:
             print(f"    search failed at offset 0: HTTP {st}", file=sys.stderr)
@@ -234,15 +248,22 @@ def walk_board(base, pages=150, limit=20, quiet=False, facets=None):
         # blows up in the curl fallback, which is the path that runs under a TLS failure.
         payload = {"appliedFacets": facets or {}, "limit": limit, "offset": offset,
                    "searchText": ""}
-        ok, st, body = _nv._req(base + "/jobs", data=payload)
+        ok, st, body = _cxs(base + "/jobs", data=payload)
         if not ok:
             if not quiet:
                 print(f"    search failed at offset {offset}: HTTP {st}", file=sys.stderr)
             return posts, st, True
-        chunk = (body or {}).get("jobPostings", []) or []
+        chunk = (body or {}).get("jobPostings")
+        # A 200 whose body has no postings LIST is an error object or a WAF page, not an
+        # empty board, and a first page that claims postings and serves none was not read.
+        # Both used to end the walk as a clean, complete, empty board (Codex, 2026-12-02).
+        if not isinstance(chunk, list):
+            return posts, st, True
         posts.extend(chunk)
         if total is None:
             total = (body or {}).get("total", 0) or 0
+            if total and not chunk:
+                return posts, st, True
         offset += limit
         if len(chunk) < limit:
             truncated = False
@@ -253,13 +274,36 @@ def walk_board(base, pages=150, limit=20, quiet=False, facets=None):
     return posts, 200, truncated
 
 
-def detail(base, external_path):
-    """The req's real location, additional locations and body, or None."""
-    ok, _st, body = _nv._req(base + external_path)
+def detail_aged(base, external_path, title="", max_age=None):
+    """(record, age in seconds), or (None, 0). Age 0 means it was read in this call.
+
+    A record read within the gate's TTL under the same listed title is reused. Fetching
+    every record on every run was 1,553 requests a day to NVIDIA alone for data that almost
+    never changes, and that volume is what drew the bot challenge.
+    """
+    url = base + external_path
+    if GATE is not None:
+        hit = GATE.cached(url, title, max_age=max_age)
+        if hit is not None:
+            return hit
+    ok, _st, body = _cxs(url)
     if not ok:
-        return None
+        return None, 0
     info = (body or {}).get("jobPostingInfo", {}) or {}
-    return info or None
+    if info and GATE is not None:
+        GATE.store(url, title, info)
+    return (info or None), 0
+
+
+def detail(base, external_path, title="", max_age=None):
+    """The req's real location, additional locations and body, or None."""
+    return detail_aged(base, external_path, title, max_age)[0]
+
+
+# A cached record may rank and exclude a posting for the full TTL, but a row about to be
+# printed as ACTIONABLE rests on canApply and the location list, which the listing's
+# unchanged title says nothing about. Those are re-read once the record is a day old.
+ACTIONABLE_MAX_AGE_S = 86400
 
 
 # Requisition ids as they appear in BOTH a Workday externalPath and a tracker note.
@@ -505,7 +549,9 @@ def sweep(entry, min_lane=2, pages=150, quiet=False, keep_all=False,
         # A failed request and a hit page-cap are both "incomplete", but the fix differs:
         # Cloud Imperium answers 422 to the standard empty-search payload, and telling
         # someone to raise --pages there sends them the wrong way entirely.
-        warn = ("  <-- REQUEST REFUSED, this tenant needs a different search payload"
+        warn = ("  <-- THROTTLED (rate limit or bot challenge): NOT a full read, cool-down set"
+                if (truncated and st == _workday_gate.THROTTLED)
+                else "  <-- REQUEST REFUSED, this tenant needs a different search payload"
                 if (truncated and st != 200)
                 else "  <-- TRUNCATED, board is larger; raise --pages" if truncated else "")
         print(f"  {label[:44]:46s} {len(posts):4d} postings (HTTP {st}){warn}",
@@ -543,49 +589,25 @@ def sweep(entry, min_lane=2, pages=150, quiet=False, keep_all=False,
     # untouched.
     if not quiet:
         print(f"    resolving {len(cands)} posting detail(s)", file=sys.stderr, flush=True)
+    build = functools.partial(_row, entry, known, gaps, min_lane, keep_all, terms)
     for n, p in enumerate(cands, 1):
         if not quiet and n % 200 == 0:
             print(f"    ... {n}/{len(cands)} details", file=sys.stderr, flush=True)
         ep = p.get("externalPath", "") or ""
-        info = detail(base, ep)
+        listed = p.get("title", "") or ""
+        info, age = detail_aged(base, ep, listed)
         if not info:
-            unread.append(p.get("title", "") or ep)
+            unread.append(listed or ep)
             continue
-        title, body_txt, lane = score_detail(info, p.get("title", ""))
-        if min_lane is not None and lane < min_lane and not keep_all:
-            continue
-        if terms and not any(t.lower() in (title + " " + body_txt).lower() for t in terms):
-            continue
-        extra = info.get("additionalLocations", []) or []
-        loc = info.get("location", "") or ""
-        # remote_flag is meant to be the ATS's own structured signal, used only to settle
-        # a location string the policy cannot otherwise read. Deriving it from the same
-        # string location_verdict is judging makes it true whenever the word "remote"
-        # appears at all, which turns every unrecognised region ("Remote - Latin America",
-        # "Remote - Africa") into an automatic pass instead of a question. Workday's detail
-        # record carries its own remoteType field; trust that, or nothing. It is a label,
-        # not a boolean, and most tenants fill it for every posting ("Fully On-Site",
-        # "Office - Flexible"), so only a label that SAYS remote counts.
-        verdict, why = _prep.location_verdict(
-            " | ".join([loc] + list(extra)), remote_type_says_remote(info.get("remoteType")))
-        m = REQ_ID.search(ep) or REQ_ID.search(json.dumps(info)[:2000])
-        req = canon_req(m.group(1)) if m else ""
-        url = f"https://{entry['tenant']}.{entry['wd']}.myworkdayjobs.com/{entry['site']}{ep}"
-        live = live_of(info)
-        unsure += live is None
-        rows.append(dict(
-            company=label, req=req, title=title, lane=lane,
-            live=live, location=loc, additional=list(extra),
-            # Scoped by company: a bare R number is one tenant's counter, and matching
-            # it across tenants marked a live posting as already done. The posting key
-            # (tenant + path id) catches what the req id cannot: a tracked row whose
-            # role cell omits the id, and bare-number tenants such as Disney.
-            verdict=verdict, why=why,
-            tracked=bool((req and tracked_key(req, label) in known) or posting_key(url) in known),
-            # How many tracker rows yielded no posting key. Non-zero means `tracked: false`
-            # is "not found in what could be read", not "confirmed new".
-            dedup_gaps=len(gaps),
-            url=url))
+        row = build(ep, info, listed, age)
+        if (row and row["live"] is True and not row["tracked"] and row["verdict"] == "pass"
+                and age > ACTIONABLE_MAX_AGE_S):
+            newer, _ = detail_aged(base, ep, listed, max_age=ACTIONABLE_MAX_AGE_S)
+            if newer:
+                row = build(ep, newer, listed, 0)
+        if row:
+            unsure += row["live"] is None
+            rows.append(row)
     # Caveats, so printed under --json too. A posting whose detail could not be read is
     # not a posting that failed the lane, and a record with no canApply is not a closure.
     note.update(unread=len(unread), unknown_live=unsure)
@@ -598,9 +620,51 @@ def sweep(entry, min_lane=2, pages=150, quiet=False, keep_all=False,
     return rows, st
 
 
+def _row(entry, known, gaps, min_lane, keep_all, terms, ep, info, listed, age):
+    """One posting's result row from its detail record, or None when it is filtered out.
+    The first six arguments are fixed for a whole tenant; sweep() binds them once."""
+    label = entry["label"]
+    title, body_txt, lane = score_detail(info, listed)
+    if lane < min_lane and not keep_all:
+        return None
+    if terms and not any(t.lower() in (title + " " + body_txt).lower() for t in terms):
+        return None
+    extra = info.get("additionalLocations", []) or []
+    loc = info.get("location", "") or ""
+    # remote_flag is meant to be the ATS's own structured signal, used only to settle
+    # a location string the policy cannot otherwise read. Deriving it from the same
+    # string location_verdict is judging makes it true whenever the word "remote"
+    # appears at all, which turns every unrecognised region ("Remote - Latin America",
+    # "Remote - Africa") into an automatic pass instead of a question. Workday's detail
+    # record carries its own remoteType field; trust that, or nothing. It is a label,
+    # not a boolean, and most tenants fill it for every posting ("Fully On-Site",
+    # "Office - Flexible"), so only a label that SAYS remote counts.
+    verdict, why = _prep.location_verdict(
+        " | ".join([loc] + list(extra)), remote_type_says_remote(info.get("remoteType")))
+    m = REQ_ID.search(ep) or REQ_ID.search(json.dumps(info)[:2000])
+    req = canon_req(m.group(1)) if m else ""
+    url = f"https://{entry['tenant']}.{entry['wd']}.myworkdayjobs.com/{entry['site']}{ep}"
+    live = live_of(info)
+    return dict(
+        company=label, req=req, title=title, lane=lane,
+        # How old the detail record behind this row is. 0 means read in this run.
+        observed_age_h=round(age / 3600, 1),
+        live=live, location=loc, additional=list(extra),
+        # Scoped by company: a bare R number is one tenant's counter, and matching
+        # it across tenants marked a live posting as already done. The posting key
+        # (tenant + path id) catches what the req id cannot: a tracked row whose
+        # role cell omits the id, and bare-number tenants such as Disney.
+        verdict=verdict, why=why,
+        tracked=bool((req and tracked_key(req, label) in known) or posting_key(url) in known),
+        # How many tracker rows yielded no posting key. Non-zero means `tracked: false`
+        # is "not found in what could be read", not "confirmed new".
+        dedup_gaps=len(gaps),
+        url=url)
+
+
 def complete(caveats):
     """True only when every tenant was walked to its end with every detail read."""
-    return all(c["http"] == 200 and not c["truncated"] and not c["unread"] for c in caveats)
+    return all(outcome(c) == "complete" for c in caveats)
 
 
 def score_detail(info, fallback_title=""):
@@ -1179,7 +1243,126 @@ def _selftest():
             bad += 1
             print("  FAIL record_seen must add a new posting once and keep its first date")
 
-    print(f"workday-sweep selftest: {len(cases)} url cases + "
+    # The gate (scripts/_workday_gate.py) only protects a tenant if every request passes
+    # through it. Structural: outside the tests, `_nv._req(` is called in exactly two
+    # places, the ungated fallback in _cxs and the transport handed to the Gate. A third
+    # call site is a request the pacing, the breaker and the cache never see.
+    global GATE
+    live_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    # Anchored at a line start: this very check names both functions in its own text.
+    live_src = (live_src[:live_src.index("\ndef _selftest(")]
+                + live_src[live_src.index("\ndef main("):])
+    if live_src.count("_nv._req(") != 2:
+        bad += 1
+        print(f"  FAIL {live_src.count('_nv._req(')} direct _nv._req( call sites; every "
+              f"request must go through _cxs")
+    with tempfile.TemporaryDirectory() as d:
+        sent = []
+
+        def _transport(url, data=None):
+            sent.append(url)
+            if "refused" in url:
+                return False, 429, None
+            if url.endswith("/jobs"):
+                return True, 200, {"total": 1, "jobPostings": [{"title": "T", "externalPath": "/job/x_R12345"}]}
+            return True, 200, {"jobPostingInfo": {"title": "T", "canApply": True}}
+
+        GATE = _workday_gate.Gate(_transport, state_path=os.path.join(d, "s.json"),
+                                  cache_path=os.path.join(d, "c.sqlite"), pace=0)
+        try:
+            ok_base = "https://ok.wd5.myworkdayjobs.com/wday/cxs/ok/Site"
+            first, second = detail(ok_base, "/job/x_R12345", "T"), detail(ok_base, "/job/x_R12345", "T")
+            if not (first and second == first and len(sent) == 1):
+                bad += 1
+                print(f"  FAIL a detail read twice must cost one request, cost {len(sent)}")
+            no_base = "https://refused.wd5.myworkdayjobs.com/wday/cxs/refused/Site"
+            n = len(sent)
+            posts, st, trunc = enumerate_board(no_base, quiet=True)
+            again = detail(no_base, "/job/y_R54321", "T")
+            if not (st == 429 and trunc and posts == [] and again is None and len(sent) == n + 1):
+                bad += 1
+                print(f"  FAIL a refused tenant must be asked once and reported incomplete "
+                      f"(st {st}, truncated {trunc}, {len(sent) - n} request(s))")
+        finally:
+            GATE.close()
+            GATE = None
+
+    # A 200 that is not a board, and a first page that claims postings and serves none,
+    # were both read as a clean, complete, empty board (Codex, 2026-12-02).
+    real_req2 = _nv._req
+    try:
+        for name, reply in (("an error object", {"error": "nope"}),
+                            ("total 100 with no postings", {"total": 100, "jobPostings": []})):
+            _nv._req = lambda url, data=None, _r=reply, **_k: (True, 200, _r)
+            posts, st, trunc = walk_board("https://x.wd5.myworkdayjobs.com/wday/cxs/x/S", quiet=True)
+            if not trunc or posts:
+                bad += 1
+                print(f"  FAIL {name} must read as an unread board, got truncated={trunc}")
+        _nv._req = lambda url, data=None, **_k: (True, 200, {"total": 0, "jobPostings": []})
+        posts, st, trunc = walk_board("https://x.wd5.myworkdayjobs.com/wday/cxs/x/S", quiet=True)
+        if trunc:
+            bad += 1
+            print("  FAIL a board that says total 0 and serves none IS a complete empty board")
+    finally:
+        _nv._req = real_req2
+
+    # One outcome per tenant, from its caveat alone.
+    full = dict(http=200, postings=3, truncated=False, unread=0)
+    for want, note in (("complete", full), ("partial", {**full, "unread": 1}),
+                       ("partial", {**full, "truncated": True}),
+                       ("partial", {**full, "http": 429}),
+                       ("not_read", dict(http=422, postings=0, truncated=True, unread=0)),
+                       ("not_read", dict(http=None, postings=0, truncated=True, unread=0))):
+        if outcome(note) != want:
+            bad += 1
+            print(f"  FAIL outcome({note}) = {outcome(note)}, want {want}")
+
+    # A cached record may rank a posting for a week, but a row about to print as
+    # ACTIONABLE is re-read once its record is a day old: the listing's unchanged title
+    # says nothing about canApply. Here the cache says open and the host now says closed.
+    with tempfile.TemporaryDirectory() as d:
+        clock = {"t": 1_800_000_000.0}
+        asked = []
+        ent = dict(base="https://z.wd5.myworkdayjobs.com/wday/cxs/z/Site", label="Z Co",
+                   tenant="z", wd="wd5", site="Site")
+        ep = "/job/US-CA-Remote/Agentic-AI-Engineer_R99999"
+        rec = {"title": "Agentic AI Engineer", "location": "US, CA, Remote",
+               "jobDescription": "Build agent evaluation harnesses. " * 5}
+
+        def _t(url, data=None):
+            asked.append(url)
+            if url.endswith("/jobs"):
+                return True, 200, {"total": 1, "jobPostings": [{"title": rec["title"], "externalPath": ep}]}
+            return True, 200, {"jobPostingInfo": {**rec, "canApply": False}}
+
+        GATE = _workday_gate.Gate(_t, state_path=os.path.join(d, "s.json"),
+                                  cache_path=os.path.join(d, "c.sqlite"), pace=0,
+                                  now=lambda: clock["t"], sleep=lambda s: None)
+        # The location gate is not under test here, and this suite runs it under more
+        # than one policy; the row only has to be one that would print as actionable.
+        real_verdict = _prep.location_verdict
+        _prep.location_verdict = lambda *_a, **_k: ("pass", "fixture")
+        try:
+            GATE.store(ent["base"] + ep, rec["title"], {**rec, "canApply": True})
+            clock["t"] += 2 * 86400
+            got, _ = sweep(ent, min_lane=-99, quiet=True)
+            fetched = [u for u in asked if u.endswith(ep)]
+            if not (len(got) == 1 and got[0]["live"] is False and len(fetched) == 1):
+                bad += 1
+                print(f"  FAIL an actionable row on a two-day-old record must be re-read: "
+                      f"live={got[0]['live'] if got else None}, {len(fetched)} detail request(s)")
+            asked.clear()
+            GATE.store(ent["base"] + ep, rec["title"], {**rec, "canApply": True})
+            got, _ = sweep(ent, min_lane=-99, quiet=True)
+            if [u for u in asked if u.endswith(ep)] or not got or got[0]["live"] is not True:
+                bad += 1
+                print("  FAIL a record read today must be reused, not fetched again")
+        finally:
+            _prep.location_verdict = real_verdict
+            GATE.close()
+            GATE = None
+
+    print(f"workday-sweep selftest: {len(cases)} url cases + 3 gate cases + 10 completeness cases + "
           f"{len(found)} discovered tenants + {len(req_cases)} req-id cases + "
           f"{len(key_cases)} req-key cases + 4 pagination "
           f"cases + 1 page-cap case + {part_checks} partition cases + "
@@ -1215,6 +1398,14 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--show-seen", action="store_true",
                     help="print rows an earlier run or scan already saw in full, not as counts")
+    ap.add_argument("--fresh", action="store_true",
+                    help="read no detail from the cache; every record is fetched and the "
+                         "cache is rewritten (slow, and the request volume that draws a "
+                         "bot challenge)")
+    ap.add_argument("--ignore-cooldown", action="store_true",
+                    help="ask hosts that refused an earlier run before their cool-down ends")
+    ap.add_argument("--pace", type=float, default=_workday_gate.PACE_S,
+                    help="seconds between requests (default %(default)s)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--print-min-lane", action="store_true",
                     help="print the lane floor this run would use, then exit")
@@ -1226,7 +1417,9 @@ def main():
         return 0
 
     if a.selftest:
-        return _selftest()
+        return _selftest() or _workday_gate._selftest()
+    if a.pages < 1:
+        ap.error("--pages must be at least 1: a walk of no pages reads as an empty board")
 
     found = tenants()
     if a.list:
@@ -1257,14 +1450,70 @@ def main():
         print(f"skipping {before - len(found)} tenant(s): {', '.join(sorted(skip))}",
               file=sys.stderr)
 
+    try:
+        with _workday_gate.sweep_lock() as lock:
+            return _run(a, found, lock)
+    except _workday_gate.SweepBusy as exc:
+        print(f"{exc}. Two sweeps at once are what drew the bot challenge; wait for it.",
+              file=sys.stderr)
+        return 3
+    except _workday_gate.GateStateError as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 3
+
+
+def open_gate(lock=None, pace=_workday_gate.PACE_S, fresh=False, ignore_cooldown=False):
+    """Set the module's GATE (once) and return it. Any tool that borrows this walker calls
+    this first, or its requests bypass the pacing, the breaker and the cool-down."""
+    global GATE
+    if GATE is None:
+        GATE = _workday_gate.Gate(
+            lambda url, data=None: _nv._req(url, data=data),
+            pace=pace, read_cache=not fresh,
+            respect_cooldown=not ignore_cooldown, lock_path=lock)
+    return GATE
+
+
+def outcome(note):
+    """complete, partial or not_read, from one tenant's caveat record alone, so the
+    summary, the JSON and mark_complete cannot tell three different stories."""
+    if note["http"] == 200 and not note["truncated"] and not note["unread"]:
+        return "complete"
+    return "partial" if note.get("postings") else "not_read"
+
+
+def _run(a, found, lock):
+    open_gate(lock, a.pace, a.fresh, a.ignore_cooldown)
+    # One record per tenant says how its read ended (outcome, why, last complete read).
+    # The stderr lists, the summary and the JSON are all derived from these records.
     rows, caveats = [], []
     for e in found:
+        host = _workday_gate.host_of(e["base"])
+        last = GATE.last_ok(host, e["base"])
+        why = GATE.refusal(host)
+        if why:
+            # http None: no request was sent, so there is no status to report.
+            caveats.append(dict(tenant=e["tenant"], label=e["label"], http=None, postings=0,
+                                truncated=True, unread=0, unknown_live=0,
+                                outcome="not_read", why=why, last_complete=last))
+            print(f"  {e['label'][:44]:46s} NOT READ ({why}); last complete read "
+                  f"{last or 'never'}", file=sys.stderr)
+            continue
         r, _st = sweep(e, min_lane=a.min_lane, pages=a.pages,
                        quiet=a.json, keep_all=a.keep_all,
                        prefilter=a.prefilter,
                        terms=[t.strip() for t in a.terms.split(",") if t.strip()] if a.terms else None,
                        caveats=caveats)
         rows.extend(r)
+        note = caveats[-1]
+        note.update(label=e["label"], outcome=outcome(note), last_complete=last)
+        if note["outcome"] == "complete":
+            GATE.mark_complete(host, e["base"])
+        else:
+            note["why"] = ("throttled (rate limit or bot challenge)" if host in GATE.tripped
+                           else f"HTTP {note['http']}" if note["http"] != 200
+                           else f"{note['unread']} detail record(s) unread" if note["unread"]
+                           else "walk truncated")
         # Emit each tenant's hits as soon as that tenant finishes. A fifteen-tenant run
         # takes long enough that it will sometimes be killed or interrupted, and a version
         # that printed only a final sorted block lost everything when that happened. The
@@ -1299,6 +1548,21 @@ def main():
                           f"                 {x['url']}", flush=True)
 
     rows.sort(key=lambda r: (-r["lane"], r["company"]))
+    # Said on stderr in both modes, and again in the summary: a tenant that was not read
+    # has no "nothing new" to report, and a short list must not pass for a quiet day.
+    print(f"\nrequests sent {GATE.sent}, detail records reused {GATE.cache_hits}",
+          file=sys.stderr)
+    not_read = [c for c in caveats if c["outcome"] == "not_read"]
+    partial = [c for c in caveats if c["outcome"] == "partial"]
+    for name, group, says in (
+            ("NOT READ", not_read, "none of their postings are in this result"),
+            ("PARTIAL", partial, "some of their postings are in this result, not all")):
+        if group:
+            print(f"{name}: {len(group)} of {len(found)} tenant(s); {says}:", file=sys.stderr)
+            for c in group:
+                print(f"   {c['label'][:44]:46s} {c['why']}; last complete read "
+                      f"{c['last_complete'] or 'never'}", file=sys.stderr)
+    GATE.close()
     if a.json:
         g = []
         tracked_urls(gaps=g)
@@ -1311,6 +1575,9 @@ def main():
     # Both numbers, always. A single count under one heading is what let the unknowns
     # pass for passes; printing them apart but summarising them together would put the
     # conflation right back into the line most likely to be read.
+    if not_read or partial:
+        print(f"\nINCOMPLETE: of {len(found)} tenant(s), {len(not_read)} were NOT READ and "
+              f"{len(partial)} were read in part. The counts below are what was read.")
     print(f"\n{len(rows)} at lane >= {a.min_lane if a.min_lane is not None else 'any'}; "
           f"{len(actionable)} ACTIONABLE (live, untracked, location passes); "
           f"{len(needs_call)} live and untracked but location UNKNOWN")

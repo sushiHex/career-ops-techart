@@ -403,7 +403,7 @@
         "$1New York City, NY"
       ]
     ],
-    "remote": "(?:\\b(?:remote|work from (?:home|anywhere)|wfh|fully distributed)\\b|^\\s*anywhere\\s*$)",
+    "remote": "(?:\\b(?:remote|work (?:from|at) (?:home|anywhere)|wfh|fully distributed)\\b|^\\s*anywhere\\s*$)",
     "remote_friendly": "\\bremote[-\\s]?friendly\\b",
     "remote_hybrid": "\\b(?:hybrid[-\\s]+remote|remote[-\\s]+hybrid)\\b",
     "state_as_city": {

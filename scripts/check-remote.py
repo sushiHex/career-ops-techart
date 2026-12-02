@@ -122,8 +122,10 @@ def listed_rule(loc, code, name):
         return None
     # A country scope over a US listing is satisfied by any US home state.
     us_ok = bool(code) and bool(US_PLACE.search(loc))
-    scope = (r"(?:state|states|location|locations)" if us_ok
-             else r"(?:state|states|location|locations|country)")
+    # "state(s)" is one ATS's spelling, behind a list of states that leaves out
+    # California; the plain-plural rule read it as consistent.
+    scope = (r"(?:states?|state\(s\)|locations?|location\(s\))" if us_ok
+             else r"(?:states?|state\(s\)|locations?|location\(s\)|country)")
     return (r"\bremote position available (?:only )?in the " + scope + r" listed\b", 5,
             "is remote only from the state listed")
 
@@ -223,6 +225,12 @@ CASES = [
      True, "CONTRADICTED", "with no home state known, a listed-state scope needs a human look", None),
     ("Utah | Remote", "This is a remote position available in the state listed on this job.",
      True, "CONTRADICTED", "remote only from the one state the posting lists"),
+    ("Ohio | Remote; Utah | Remote",
+     "This is a remote position available in the state(s) listed on this job.",
+     True, "CONTRADICTED", "one ATS writes state(s), and its list leaves out California"),
+    ("California | Remote; Utah | Remote",
+     "This is a remote position available in the state(s) listed on this job.",
+     True, "consistent", "the same rule over a list that names the candidate's home state"),
     ("Remote (EMEA/East Coast)", "", True, "consistent",
      "a geography outside the candidate's reach does not make the body contradict "
      "remote; that is the location gate's job, not this tool's"),

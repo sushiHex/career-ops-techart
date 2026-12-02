@@ -514,6 +514,20 @@ function isScopedRemote(option, signals) {
 }
 
 /**
+ * Is this option, classified as `r`, a place the candidate cannot reach? Non-US, or naming
+ * US states none of which is reached and no commute place. A bare country or a city with no
+ * state names no state, so it is not evidence of elsewhere. _location.py Policy._elsewhere.
+ */
+function elsewhere(n, r, s) {
+  if (r.kind === 'foreign') return true;
+  // Excluded states, and states named only as a trip, an office or a preference ("Remote |
+  // travel to Utah", "Utah preferred"), say nothing about where the job is.
+  const named = weakStates(noTravel(exclusions(n)[1]));
+  return r.v !== 'pass' && named.size > 0 && !hasAny(named, (c) => s.reachable.has(c))
+    && commuteIn(n, s) === null;
+}
+
+/**
  * Decide a posting from its location options: any workable option wins.
  * scripts/_location.py Policy.decide() is the same function.
  *
@@ -557,11 +571,18 @@ export function decideLocations(input, signals, meta = {}) {
     }
     return r;
   });
-  // A bare "Remote" beside options that are all foreign could be that country's.
+  // A bare "Remote" takes its scope from the places beside it (presets/README.md, step 1).
+  // When every other option is somewhere the candidate cannot reach, a non-US place or a US
+  // place naming only unreached states ("Utah | Remote", "Remote | Europe | Washington,
+  // DC"), the remote option may be remote from THERE, so it is a question. One reachable
+  // place, a commute place, a bare country or any passing option beside it keeps it
+  // remote-US. _location.py Policy.decide() is the same step.
   const bare = kept.map(([, n], i) => (isRemote(n) && bareRemote(n) ? i : -1)).filter((i) => i >= 0);
-  const others = results.filter((_, i) => !bare.includes(i));
-  if (bare.length && others.length && others.every((r) => r.kind === 'foreign')) {
-    bare.forEach((i) => { results[i] = { v: 'unknown', why: 'a bare remote entry next to a non-US place; confirm which country the remote option covers before judging', kind: 'ambiguous' }; });
+  const others = kept.map(([, n], i) => [n, results[i]]).filter((_, i) => !bare.includes(i));
+  if (bare.length && others.length && others.every(([n, r]) => elsewhere(n, r, signals))) {
+    // Only a PASS is questioned: a bare remote already failed by a dangling exclusion
+    // ("Remote | excluding CA | Utah") keeps its answer.
+    bare.filter((i) => results[i].v === 'pass').forEach((i) => { results[i] = { v: 'unknown', why: 'a bare remote entry beside places the candidate cannot reach; confirm the remote option is not limited to them before judging', kind: 'ambiguous' }; });
   }
   // Among unknowns a REGION question wins, or the answer depends on option order: with the
   // ATS isRemote flag, "Remote, Flexible | AMER - Remote" passed and the reverse stayed
@@ -747,6 +768,10 @@ const SELFTEST_OPTIONS = [
   ['Pennsylvania, USA - Remote', 'reject', 'Autodesk spells the state out'],
   ['Remote Massachusetts', 'reject', 'Adobe writes it with no punctuation'],
   ['Indiana - Remote', 'reject', 'Salesforce leads with the state'],
+  // Some Workday tenants write remote as "Work at Home - <State>"; it read as
+  // an unnamed California place until the grammar learnt "work at home".
+  ['Work at Home - California', 'accept', 'Workday work-at-home, scoped to California'],
+  ['Work at Home - Virginia', 'reject', 'Workday work-at-home, scoped to another state'],
   // Autodesk's Eightfold front end puts a sales region before the country. The scope shape
   // is anchored at the start, so before the grammar folded the region away Texas read as a
   // weak mention and this was a question (Autodesk 26WD134728).
@@ -934,6 +959,39 @@ if (invokedDirectly) {
     bad++;
     console.log(`FAIL  posting "Chicago, IL | Hybrid"\n      got ${hybridOnly}, want reject (a bare "Hybrid" option is a placeholder)`);
   }
+  // A bare "Remote" takes its scope from the places beside it (2026-11-11): beside only
+  // places the candidate cannot reach it is a question, not remote-US. These are POSTINGS,
+  // since the rule is about the options around the bare one.
+  const POLICY_POSTINGS = [
+    [ca, 'Utah | Remote', 'unknown', 'a Utah office beside a bare Remote'],
+    [ca, 'Lehi, UT | Remote', 'unknown', 'the same with the city named'],
+    [ca, 'Utah, United States | Remote', 'unknown', 'a country inside an address is part of the place'],
+    [ca, 'Atlanta, GA | Hybrid | Remote', 'unknown', 'a bare work arrangement is not a US marker'],
+    [ca, 'Atlanta, GA - Remote / Hybrid', 'unknown', 'Georgia as a weak mention in one option'],
+    [ca, 'Remote | Europe | Washington, DC', 'unknown', 'nothing in it is US-wide remote'],
+    [ca, 'Remote, US', 'accept', 'a country marker on the remote option'],
+    [ca, 'United States (Remote)', 'accept', 'country first'],
+    [ca, 'Remote - USA', 'accept', 'dash-written'],
+    [ca, 'Menlo Park, CA | Remote, US', 'accept', 'the remote option names the US'],
+    [ca, 'Los Angeles, CA | Remote', 'accept', 'a commute place beside it'],
+    [ca, 'San Francisco, CA | Remote', 'accept', 'a home-state place beside it'],
+    [ca, 'Utah | United States | Remote', 'accept', 'a bare country option is a US-wide marker'],
+    [ca, 'Remote | Utah | Irvine, CA', 'accept', 'one reachable neighbour keeps it remote-US'],
+    [ca, 'Remote', 'accept', 'a bare Remote alone'],
+    [ca, 'Remote | excluding CA | Utah', 'reject', 'an exclusion\'s fail is kept; only a pass is questioned'],
+    [ca, 'Remote | travel to Utah', 'accept', 'a trip is not a place of work'],
+    [ca, 'Remote | Utah preferred', 'accept', 'nor is a preference'],
+    [tx, 'San Francisco, CA | Remote', 'unknown', 'TX: California is a place a Texan cannot reach'],
+    [none, 'Lehi, UT | Remote', 'unknown', 'no home state: a state-placed Remote is a question'],
+  ];
+  for (const [sig, input, want, why] of POLICY_POSTINGS) {
+    const got = decideLocations(input, sig).verdict;
+    if (got !== want) {
+      bad++;
+      console.log('FAIL  policy posting ' + JSON.stringify(input)
+        + '\n      got ' + got + ', want ' + want + ' (' + why + ')');
+    }
+  }
   for (const [sig, option, want, why] of POLICY_CASES) {
     const got = classifyLocationOption(option, sig);
     if (got !== want) {
@@ -982,11 +1040,13 @@ if (invokedDirectly) {
   for (const [label, ok] of effChecks) {
     if (!ok) { bad++; console.log('FAIL  effectiveLocationFilter: ' + label); }
   }
-  const total = SELFTEST_OPTIONS.length + SELFTEST_POSTINGS.length + POLICY_CASES.length + KIND_CASES.length;
+  const total = SELFTEST_OPTIONS.length + SELFTEST_POSTINGS.length + POLICY_CASES.length
+    + POLICY_POSTINGS.length + KIND_CASES.length;
   console.log(bad
     ? '\n' + bad + ' of ' + total + ' cases failed'
     : 'all ' + SELFTEST_OPTIONS.length + ' option cases, '
       + SELFTEST_POSTINGS.length + ' posting cases, ' + POLICY_CASES.length
-      + ' policy cases and ' + KIND_CASES.length + ' kind cases pass');
+      + ' policy cases, ' + POLICY_POSTINGS.length + ' policy posting cases and '
+      + KIND_CASES.length + ' kind cases pass');
   process.exit(bad ? 1 : 0);
 }

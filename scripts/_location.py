@@ -556,13 +556,21 @@ class Policy:
                     continue
             kept.append(n)
         results = [self.classify(n, dangling) for n in kept]
-        # A bare "Remote" beside options that are all foreign could be that country's.
+        # A bare "Remote" takes its scope from the places beside it (presets/README.md, step
+        # 1). When every other option is somewhere the candidate cannot reach, a non-US place
+        # or a US place naming only unreached states ("Utah | Remote", "Remote | Europe |
+        # Washington, DC"), the remote option may be remote from THERE, so it is a question.
+        # One reachable place, a commute place, a bare country or any passing option beside
+        # it keeps it remote-US. location-core.mjs decideLocations() is the same step.
         bare = [i for i, n in enumerate(kept) if is_remote(n) and _bare_remote(n)]
-        others = [r for i, r in enumerate(results) if i not in bare]
-        if bare and others and all(r[2] == "foreign" for r in others):
-            for i in bare:
-                results[i] = ("unknown", "a bare remote entry next to a non-US place; confirm which "
-                              "country the remote option covers before judging", "ambiguous")
+        others = [(n, r) for i, (n, r) in enumerate(zip(kept, results)) if i not in bare]
+        if bare and others and all(self._elsewhere(n, r) for n, r in others):
+            # Only a PASS is questioned: a bare remote already failed by a dangling exclusion
+            # ("Remote | excluding CA | Utah") keeps its answer.
+            for i in (i for i in bare if results[i][0] == "pass"):
+                results[i] = ("unknown", "a bare remote entry beside places the candidate cannot "
+                              "reach; confirm the remote option is not limited to them before "
+                              "judging", "ambiguous")
         # Among unknowns a REGION question wins. Taking the first unknown made the answer
         # depend on option order: with the ATS isRemote flag set, "Remote, Flexible |
         # AMER - Remote" passed (eval-prep upgrades an `unrecognised` kind) while the reverse
@@ -574,6 +582,18 @@ class Policy:
                     return r
         # Every option was an exclusion with nothing to exclude from ("except CA").
         return "unknown", "no option could be read", "none"
+
+    def _elsewhere(self, n, r):
+        """Is this option, classified as `r`, a place the candidate cannot reach? Non-US, or
+        naming US states none of which is reached and no commute place. A bare country or a
+        city with no state names no state, so it is not evidence of elsewhere."""
+        if r[2] == "foreign":
+            return True
+        # Excluded states, and states named only as a trip, an office or a preference
+        # ("Remote | travel to Utah", "Utah preferred"), say nothing about where the job is.
+        named = weak_states(no_travel(exclusions(n)[1]))
+        return (r[0] != "pass" and bool(named) and not (named & self.reachable())
+                and self._commute_in(n) is None)
 
     @property
     def home_display(self):
@@ -659,6 +679,22 @@ def _selftest():
           "foreign city beside a commute place lists it; a foreign country qualifies it")
     check(ca.decide("Ontario")[0] == "unknown" and ca.decide("Ontario, CA")[0] == "pass",
           "a bare city from a 'City, ST' commute entry is a question")
+    # A bare "Remote" beside only places the candidate cannot reach is a question; beside a
+    # reachable place, a country-wide marker or a home-state place it stays remote-US.
+    check(all(ca.decide(x)[:3:2] == ("unknown", "ambiguous") for x in (
+              "Utah | Remote", "Lehi, UT | Remote", "Remote | Europe | Washington, DC",
+              "Atlanta, GA | Hybrid | Remote"))
+          and ca.decide("Atlanta, GA - Remote / Hybrid")[0] == "unknown"
+          and all(ca.decide(x)[0] == "pass" for x in (
+              "Remote", "Remote, US", "United States (Remote)", "Remote - USA", "Menlo Park, CA | Remote, US",
+              "Los Angeles, CA | Remote", "San Francisco, CA | Remote", "Utah | United States | Remote",
+              "Remote | Utah | Irvine, CA"))
+          and ca.decide("Remote | excluding CA | Utah")[0] == "fail"
+          and ca.decide("Remote | travel to Utah")[0] == "pass"
+          and ca.decide("Remote | Utah preferred")[0] == "pass"
+          and tx.decide("San Francisco, CA | Remote")[0] == "unknown"
+          and neutral.decide("Lehi, UT | Remote")[0] == "unknown",
+          "a bare Remote takes its scope from the places beside it")
     houston = Policy({"home_state": {"code": "TX"}, "commute": {"signals": ["Houston", "Missouri City"]}}, "f")
     check(houston.commute_states == set(), "a state name inside a city name reaches no state")
     try:

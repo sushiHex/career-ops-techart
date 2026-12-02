@@ -208,7 +208,7 @@ export function rebuildRow(parts) {
 
 export const CANONICAL_STATUSES = [
   'evaluated', 'applied', 'responded', 'interview',
-  'offer', 'rejected', 'discarded', 'skip',
+  'offer', 'rejected', 'discarded', 'closed', 'skip',
 ];
 
 // Legacy and Spanish spellings, each mapped onto a canonical status.

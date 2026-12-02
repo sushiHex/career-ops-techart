@@ -62,7 +62,7 @@ function actionableReports() {
     const score = parseFloat(sm[1]);
     const status = row.status;
     const reportFile = reportFileOf(row.raw);
-    if (score >= 4.0 && !['Rejected', 'Discarded', 'SKIP'].includes(status) && reportFile) {
+    if (score >= 4.0 && !['Rejected', 'Discarded', 'Closed', 'SKIP'].includes(status) && reportFile) {
       // `role` is needed by prefFactor: a de-prioritised title keeps only a
       // fraction of its company preference, so omitting it overstates the score.
       out.set(reportFile, { company: row.company, role: row.role, score, status });
@@ -225,6 +225,12 @@ if (gatedBad > 0 || gatedUnparsed > 0) {
     for (const f of unparsedGated) console.error(`  - ${f}`);
     console.error('Every report needs a "## Machine Summary" yaml block with the five score fields.');
   }
+  process.exit(1);
+}
+// A positive red_flags_adj raises a score through the penalty slot; it was counted and
+// printed but never failed the gate (Codex review, 2026-11-17).
+if (positiveRf > 0) {
+  console.error(`FAIL: ${positiveRf} report(s) carry red_flags_adj > 0; a penalty cannot be positive.`);
   process.exit(1);
 }
 

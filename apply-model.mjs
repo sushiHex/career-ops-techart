@@ -32,12 +32,18 @@ const args = guardArgs({
   flags: [
     ['--apply', 'rewrite data/applications.md (default is a dry run)'],
     ['--reports', 'with --apply, also annotate each report with the model output'],
+    ['--include-closed', 'with --apply, also rewrite Rejected, Discarded, Closed and SKIP rows'],
   ],
   notes: 'Dry run by default. Nothing is written without --apply.',
   writesByDefault: false,
 });
 const APPLY = args.has('--apply');
 const REPORTS = args.has('--reports');
+// A closed row's score is a record of a past decision. Re-deriving it on every --apply
+// rewrote 11 June rows on 2026-11-17 during an unrelated preference change, and the dry
+// run listed only live movers, so nobody saw them coming. Closed rows are now listed and
+// left as recorded unless asked for explicitly.
+const INCLUDE_CLOSED = args.has('--include-closed');
 
 // Sibling modules resolve beside this file, so it runs from any directory; the
 // data it reads (data/, reports/) stays relative to where it is run.
@@ -48,7 +54,7 @@ const { applyModel, loadPrefs, MODEL, persistedArrangement, reportModelText } = 
 const TRACKER = join('data', 'applications.md');
 const TODAY = '2026-07-27';
 
-const DEAD = new Set(['Rejected', 'Discarded', 'SKIP']);
+const DEAD = new Set(['Rejected', 'Discarded', 'Closed', 'SKIP']);
 const prefs = loadPrefs();
 if (!existsSync(TRACKER)) {
   console.log(`no ${TRACKER} yet — nothing to apply`);
@@ -114,7 +120,7 @@ for (const row of trackerRows(lines, colmap)) {
     num, co: row.company, role: row.role, status: row.status,
     from: Number.isFinite(shown) ? shown : null, base: r.base, to: r.final,
     cf: r.compFactor, pf: r.prefFactor, af: r.arrFactor,
-    pref: r.pref, damped: r.damped, arr: r.arrangement, path: p, dead,
+    pref: r.pref, damped: r.damped, arr: r.arrangement, near: r.nearCommute, path: p, dead,
     compStatus: r.compStatus, fitFactor: r.fitFactor, skillsFit: r.skillsFit,
   };
   // Annotation covers every scored row, not just the ones whose tracker cell
@@ -131,7 +137,7 @@ for (const row of trackerRows(lines, colmap)) {
       num, co: row.company, role: row.role, status: row.status,
       from: Number.isFinite(shown) ? shown : null, base: r.base, to: r.final,
       cf: r.compFactor, pf: r.prefFactor, af: r.arrFactor,
-      pref: r.pref, damped: r.damped, arr: r.arrangement, path: p, dead,
+      pref: r.pref, damped: r.damped, arr: r.arrangement, near: r.nearCommute, path: p, dead,
     });
   }
 
@@ -144,6 +150,7 @@ for (const row of trackerRows(lines, colmap)) {
     malformed.push(`#${num} ${row.company} — column ${colmap.score} is "${String(row.score).slice(0, 30)}", not a score`);
     continue;
   }
+  if (dead && !INCLUDE_CLOSED) continue;
   out[row.line] = setCell(row.raw, colmap, 'score', `${next}/5`);
 }
 
@@ -158,6 +165,14 @@ if (malformed.length) {
   console.log('');
   console.log(`  SKIPPED as malformed (${malformed.length}) — score column is not a score, row left untouched:`);
   for (const m of malformed) console.log(`    ${m}`);
+}
+const closedChanges = changes.filter((x) => x.dead);
+if (closedChanges.length) {
+  console.log('');
+  console.log(`  closed rows the model would move (${closedChanges.length}) — ${INCLUDE_CLOSED ? 'WRITTEN (--include-closed)' : 'left as recorded; pass --include-closed to rewrite them'}:`);
+  for (const x of closedChanges) {
+    console.log(`    ${String(x.from ?? '?').padEnd(4)} -> ${x.to.toFixed(2).padEnd(5)} #${x.num.padEnd(4)} ${x.status.padEnd(9)} ${x.co.slice(0, 20).padEnd(20)} ${x.role.slice(0, 34)}`);
+  }
 }
 console.log('');
 
@@ -260,6 +275,10 @@ for (const x of scored) {
     (_, left, right) => `${left}${x.to.toFixed(2)}${right}`);
   text = text.replace(/^(\|\s*base\s*\|\s*)[\d.]+(\s*\|)/gim,
     (_, left, right) => `${left}${x.base.toFixed(2)}${right}`);
+  // The factor row moves too, or a report shows the new final beside the old damp
+  // (Codex, 2026-11-21: 3.70 written next to the superseded onsite x0.943).
+  text = text.replace(/^\|\s*arrFactor[^|\n]*\|\s*×?[\d.]+(\s*\|)/gim,
+    (_, right) => `| arrFactor (${x.arr}${x.near ? ', near commute' : ''}) | ×${x.af.toFixed(3)}${right}`);
   writeFileSync(x.path, text, 'utf-8');
 }
 console.log(`  reports annotated: ${touched} new, ${refreshed} refreshed`);

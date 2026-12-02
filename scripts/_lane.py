@@ -243,6 +243,10 @@ _CASES = [
     ("Sr. AI Agent Developer (Remote)", "", 4),
     ("Senior Software Engineer, CoPilot Agent Platform", "", 4),
 ]
+# The software senses of the word, which the hardware family must never reach.
+_SOFTWARE_HARNESS = ["Software Engineer, Harness Platform", "Agent Harness Engineer",
+                     "Eval Harness Engineer", "Test Harness Engineer", "Eval Harness Design Engineer",
+                     "Agentic Harness Design Lead"]
 
 
 def _selftest():

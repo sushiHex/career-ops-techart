@@ -1698,6 +1698,29 @@ def _qualifier(field, segment):
     return phrases
 
 
+def posted_iso(v):
+    """An ATS's own posting date as YYYY-MM-DD, or None.
+
+    Each ATS states when a posting went up in its own field and shape: Greenhouse
+    `first_published` (ISO with offset), Ashby `publishedAt` (ISO), Lever `createdAt`
+    (epoch milliseconds), Workday `jobPostingInfo.startDate` (a bare date),
+    SmartRecruiters `releasedDate`, schema.org `datePosted`. Greenhouse `updated_at` is
+    NOT one: any edit moves it. A value that is none of these shapes yields None, never
+    a guess, so the dashboard falls back to the date the posting was first seen.
+    """
+    if isinstance(v, bool) or v in (None, ""):
+        return None
+    if isinstance(v, (int, float)):
+        import datetime as _dt
+        try:
+            secs = v / 1000 if v > 1e11 else v
+            return _dt.datetime.fromtimestamp(secs, _dt.timezone.utc).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", str(v))
+    return m.group(1) if m else None
+
+
 def greenhouse_record(d, board, **extra):
     """One Greenhouse posting record as a resolver result.
 
@@ -1761,6 +1784,8 @@ def greenhouse_record(d, board, **extra):
                 remote_txt=(remote_meta.strip().lower() in ("yes", "true")
                             if remote_meta else
                             says_remote(txt)),
+                posted=posted_iso(d.get("first_published")),
+                updated=posted_iso(d.get("updated_at")),
                 **extra)
 
 
@@ -1780,6 +1805,7 @@ def workday_record(info, **extra):
     return dict(ats="workday", live=bool(info.get("canApply")), title=info.get("title"),
                 location=" | ".join(locs), pay=pays(jd), jd=jd,
                 remote_txt=says_remote(*locs),
+                posted=posted_iso(info.get("startDate")),
                 **extra)
 
 
@@ -2196,6 +2222,7 @@ def jsonld_describe(page_html, url=None):
     # total in comp_verdict and armed the floor gate (Codex, 2026-10-30).
     summary = f"Base salary: {pay[0]}" if pay and pay == ld_pay else None
     return dict(title=title, location=" | ".join(places), jd=jd,
+                posted=posted_iso(j.get("datePosted")),
                 pay=pay, comp_summary=summary,
                 company=company,
                 remote_txt=remote or says_remote(*places))
@@ -2651,6 +2678,22 @@ def wraps_another_url(url):
     return any(maps_to_a_board(h) for h in EMBEDDED_HOST.findall(rest))
 
 
+def ashby_record_is(j, jid):
+    """True when Ashby posting record `j` IS posting `jid`: its own `id`, or the last
+    path segment of its own jobUrl/applyUrl. Never a substring of the whole record,
+    since a description may link a sibling posting by its uuid."""
+    jid = jid.lower()
+    if str(j.get("id") or "").lower() == jid:
+        return True
+    for k in ("jobUrl", "applyUrl"):
+        u = str(j.get(k) or "").lower().split("?")[0].rstrip("/")
+        if u.endswith("/application"):
+            u = u[: -len("/application")]
+        if u and u.rsplit("/", 1)[-1] == jid:
+            return True
+    return False
+
+
 def resolve(url):
     u = canonical_workday_url(url.strip())
     # A wrapper is refused outright, not unwrapped. Cutting the query is not enough
@@ -2717,7 +2760,11 @@ def resolve(url):
                 return unreadable("ashby", st, "the posting API response")
             postings = [j for j in d["jobs"] if isinstance(j, dict)] if isinstance(d["jobs"], list) else []
             for j in postings:
-                if jid in json.dumps(j):
+                # Match the posting's OWN id, never a substring of the whole record:
+                # a body that links another posting carries that posting's uuid, and
+                # the old `jid in json.dumps(j)` returned the first record mentioning
+                # it (a posting resolved as the board's General Application).
+                if ashby_record_is(j, jid):
                     txt = clean(j.get("descriptionHtml") or j.get("descriptionPlain") or "")
                     # Ashby's remote option often lives in secondaryLocations rather
                     # than the primary string: GC AI posts "San Mateo, California" with
@@ -2743,7 +2790,8 @@ def resolve(url):
                                 location=" | ".join(locs),
                                 pay=prefer_structured(pays(txt), a_pay, has_band),
                                 comp_summary=a_summary, jd=txt,
-                                org=org, remote_txt=bool(j.get("isRemote")))
+                                org=org, remote_txt=bool(j.get("isRemote")),
+                                posted=posted_iso(j.get("publishedAt")))
             # AN EMPTY BOARD CLOSES NOTHING. `{"jobs": []}`
             # parses, so `need=("jobs",)` is satisfied and the loop above simply finds
             # nothing, which read as "absent from board" and retired every row on that
@@ -2801,6 +2849,7 @@ def resolve(url):
             sr_pay, sr_summary = lever_pay(sr)
             has_sr = isinstance(sr, dict) and any(sr.get(k) not in (None, "") for k in ("min", "max"))
             return dict(ats="lever", live=True, title=d.get("text"), org=m.group(1),
+                        posted=posted_iso(d.get("createdAt")),
                         location=" | ".join(locs),
                         pay=prefer_structured(pays(txt), sr_pay, has_sr),
                         comp_summary=sr_summary, jd=txt,
@@ -2999,6 +3048,7 @@ def resolve(url):
             parts = [loc.get("city"), loc.get("region"), loc.get("country")]
             txt = clean(json.dumps(d.get("jobAd", {})))
             return dict(ats="smartrecruiters", live=True, title=d.get("name"),
+                        posted=posted_iso(d.get("releasedDate")),
                         org=company, company=stated_employer(d, "company", "name"),
                         location=", ".join([p for p in parts if p]), jd=txt, pay=pays(txt),
                         remote_txt=bool(loc.get("remote")) or
@@ -4368,7 +4418,7 @@ def behaviour_cases():
     # structured Salary component, with a DECIMAL K in the summaries. OpenAI: an hourly
     # rate with a null scrapeable summary. Plus a CAD band and a monthly one, both real.
     def _ashby_api(org, comp, body="Build agent tooling."):
-        jid = "34413f8d-26bf-4bbc-8ade-eb309a0e2245"
+        jid = "a7fe83b2-c561-54b9-6b03-a312d80a6324"
         listing = json.dumps({"jobs": [{"id": jid, "title": "Staff Agent Engineer",
                                         "location": "Remote", "isRemote": True,
                                         "descriptionPlain": body, "compensation": comp}]})
@@ -4399,6 +4449,24 @@ def behaviour_cases():
     r = _ashby_api("ashbyhour", HOURLY_C)
     check(r.get("pay") == ["$60.58 - $108.17 per hour"],
           f"an hourly Ashby component must be labelled per hour: {r.get('pay')}")
+
+    # A sibling posting whose body LINKS the requested one must not be returned for it
+    # (a posting resolved as the board's General Application): identity is the record's own id.
+    _want = "7c1f4a2e-0b9d-4e55-9a3c-2f7d61e0aa01"
+    _sib = json.dumps({"jobs": [
+        {"id": "11111111-2222-4333-8444-555555555555", "title": "General Application",
+         "location": "Remote", "descriptionPlain":
+         f"See also https://jobs.ashbyhq.com/acme/{_want}"},
+        {"id": _want, "title": "Example Engineer", "location": "Remote",
+         "descriptionPlain": "Build benchmarks."}]})
+    r = with_fetch(lambda url, *a, **k: (200, _sib) if "api.ashbyhq.com" in url else (404, ""),
+                   f"https://jobs.ashbyhq.com/acme/{_want}")
+    check(r.get("title") == "Example Engineer",
+          f"an Ashby record that merely links the id must not be returned: {r.get('title')!r}")
+    check(ashby_record_is({"jobUrl": f"https://jobs.ashbyhq.com/x/{_want.upper()}/"}, _want),
+          "a record's own jobUrl names it, case and trailing slash aside")
+    check(not ashby_record_is({"id": "other", "descriptionPlain": _want}, _want),
+          "a description mention is not identity")
     # Components only, no text summary: the equity component is still basis evidence, and
     # must reach comp_summary as a word eval-prep's basis rule reads.
     r = _ashby_api("ashbyhourbare", {"summaryComponents": HOURLY_C["summaryComponents"]})
@@ -4502,6 +4570,16 @@ def behaviour_cases():
     check(jload('{"title": "X", "state": "published"}', need=("title", "state"))
           == {"title": "X", "state": "published"},
           "a response carrying every required field must still be returned")
+    # Posting dates: each ATS's shape normalises to one date, anything else to None.
+    check(posted_iso("2026-10-15T05:28:20-04:00") == "2026-10-15", "Greenhouse first_published")
+    check(posted_iso("2026-11-06") == "2026-11-06", "Workday startDate")
+    check(posted_iso(1786469891368) == "2026-08-11", "Lever createdAt in epoch ms")
+    check(posted_iso("Posted 6 Days Ago") is None and posted_iso(None) is None
+          and posted_iso(True) is None, "a relative label or a non-date is not a posting date")
+    check(greenhouse_record({"title": "X", "first_published": "2026-10-01T00:00:00Z"},
+                            "b")["posted"] == "2026-10-01", "greenhouse_record carries posted")
+    check(workday_record({"title": "X", "startDate": "2026-11-02"})["posted"] == "2026-11-02",
+          "workday_record carries posted")
     # An empty search RAN. Requiring truthiness rather than presence would turn a clean
     # "found nothing" into "not checked" and stall workday_reslug for ever.
     check(jload('{"jobPostings": []}', need=("jobPostings",)) == {"jobPostings": []},

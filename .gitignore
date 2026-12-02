@@ -23,6 +23,9 @@ data/parser-output/**/*.json
 !data/parser-output/.gitkeep
 !data/parser-output/**/.gitkeep
 data/cache/
+data/workday-throttle.json
+data/board-seen.tsv
+data/board-reads.tsv
 reports/*.md
 reports/superseded/
 !reports/.gitkeep

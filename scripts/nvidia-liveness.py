@@ -39,9 +39,26 @@ HDRS = {"User-Agent": UA, "Accept": "application/json", "Content-Type": "applica
         "Referer": "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"}
 
 
+def is_bot_challenge(err):
+    """A Cloudflare challenge, which Workday serves as HTTP 429 or 403 with an HTML page.
+
+    It is not a rate limit: there is no Retry-After and a retry seconds later meets the
+    same page. Retrying it five times per request, for every posting on the board, is what
+    kept a tenant challenged for a day on 2026-12-01. The caller stops instead.
+    """
+    try:
+        return bool(err.headers.get("cf-mitigated"))
+    except Exception:
+        return False
+
+
 def _req(url, data=None, tries=5):
     """Return (ok, status, body). ok=True ONLY on a real 200 with parsed JSON.
-    Retries transient failures (403/429/5xx/network) with exponential backoff + jitter."""
+    Retries transient failures (403/5xx/network) with exponential backoff + jitter.
+
+    A 429, and a bot challenge under any status, is returned at once as 429 and never
+    retried here: retries inside this function are requests the caller's breaker cannot
+    see (Codex, 2026-12-02: a 429 then a 200 cost two requests and tripped nothing)."""
     last = 0
     for i in range(tries):
         try:
@@ -52,7 +69,9 @@ def _req(url, data=None, tries=5):
                 return True, resp.status, json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             last = e.code
-            if e.code in (403, 429, 500, 502, 503, 504) and i < tries - 1:
+            if e.code == 429 or is_bot_challenge(e):
+                return False, 429, None
+            if e.code in (403, 500, 502, 503, 504) and i < tries - 1:
                 time.sleep(min(1.2 * (2 ** i) + random.uniform(0, 0.6), 10))
                 continue
             return False, e.code, None
@@ -77,7 +96,11 @@ def _req(url, data=None, tries=5):
 def _req_curl(url, data=None):
     """Transport fallback. Returns the same (ok, status, body) triple as _req."""
     import subprocess, tempfile
-    cmd = ["curl", "-s", "-o", "-", "-w", "\n%{http_code}", "--max-time", "25"]
+    # The response headers go to a file: the curl path must recognise a bot challenge too,
+    # or a challenge served as 403 reads as an ordinary miss and the caller keeps asking.
+    hdr = tempfile.NamedTemporaryFile("w", suffix=".hdr", delete=False)
+    hdr.close()
+    cmd = ["curl", "-s", "-o", "-", "-D", hdr.name, "-w", "\n%{http_code}", "--max-time", "25"]
     for k, v in HDRS.items():
         cmd += ["-H", "%s: %s" % (k, v)]
     tmp = None
@@ -90,17 +113,25 @@ def _req_curl(url, data=None):
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=40).stdout
         body_txt, _, code = out.rpartition("\n")
         status = int(code.strip() or 0)
+        try:
+            with open(hdr.name, encoding="utf-8", errors="replace") as f:
+                challenged = "cf-mitigated" in f.read().lower()
+        except OSError:
+            challenged = False
+        if challenged or status == 429:
+            return False, 429, None
         if status != 200:
             return False, status, None
         return True, status, json.loads(body_txt)
     except Exception:
         return False, 0, None
     finally:
-        if tmp:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
+        for t in (tmp, hdr):
+            if t:
+                try:
+                    os.unlink(t.name)
+                except OSError:
+                    pass
 
 
 def _post(url, payload):
@@ -109,11 +140,24 @@ def _post(url, payload):
     return status, (json.dumps(body) if ok else "")
 
 
+def resolve_ex(jr):
+    """(externalPath, search_ok, throttled). search_ok=False => the search was not read to
+    its end cleanly (UNKNOWN); (None, True, False) is a clean absence (CLOSED). `throttled`
+    says the host refused the search, so the caller does not ask it again for a stored slug."""
+    statuses = []
+
+    def send(url, payload):
+        status, text = _post(url, payload)
+        statuses.append(status)
+        return status, text
+
+    ep, searched = _rr.workday_search(BASE, jr, send=send)
+    return ("/" + ep if ep else None), searched, 429 in statuses
+
+
 def resolve(jr):
-    """Return (externalPath, search_ok). search_ok=False => the search was not read to its
-    end cleanly (UNKNOWN); (None, True) is a clean absence (CLOSED)."""
-    ep, searched = _rr.workday_search(BASE, jr, send=_post)
-    return ("/" + ep if ep else None), searched
+    """(externalPath, search_ok); see resolve_ex."""
+    return resolve_ex(jr)[:2]
 
 
 def home_remote_ok(locs, policy=None):
@@ -191,7 +235,12 @@ def local_path(jr):
 
 
 def check(jr):
-    ep, search_ok = resolve(jr)
+    ep, search_ok, throttled = resolve_ex(jr)
+    if not search_ok and throttled:
+        # The host said stop. A second request for a stored slug is one more request to a
+        # host that is refusing them, and its answer would be the same refusal.
+        return {"req": jr, "state": "UNKNOWN", "live": None,
+                "detail": "throttled (rate limit or bot challenge); not asked again, retry later"}
     if not search_ok:
         # Fall back to a slug this repo already recorded, rather than reporting blind.
         ep2 = local_path(jr)
@@ -229,18 +278,20 @@ def check(jr):
     al = info.get("additionalLocations", []) or []
     # NVIDIA sets remote-eligible states PER REQ. "US, CA, Remote" in the location list means a
     # California resident can work it fully remote; its absence means the CA entry is Santa
-    # Clara onsite. The same holds for whichever home state is configured.
+    # Clara onsite. The same holds for whichever home state is configured. An unread detail
+    # has no locations, and "no remote entry" from an empty list is not a NO: detail_read says so.
     home_remote = home_remote_ok([info.get("location", "")] + al)
     return {"req": jr, "state": "LIVE", "live": True, "title": info.get("title", ""),
             "location": info.get("location", "?"), "additionalLocations": al,
             "home_remote": home_remote, "remote": info.get("remoteType", "?"),
             "endDate": info.get("endDate", "(none)"),
-            "canApply": info.get("canApply", "?" if ok else "detail-unavailable"), "path": ep}
+            "canApply": info.get("canApply", "?" if ok else "detail-unavailable"), "path": ep,
+            "detail_read": ok}
 
 
 def _selftest():
     """home_remote_ok against fixed policies, never the user's, and the search walk. No network."""
-    global _req, resolve, local_path
+    global _req, resolve_ex, local_path
     ca = _location.preset("california-socal")
     tx = _location.Policy({"home_state": {"code": "TX", "name": "Texas"}}, "fixture:texas")
     none = _location.preset("remote-us")
@@ -300,8 +351,8 @@ def _selftest():
                 print(f"  FAIL resolve: got {got}, want {want} ({why})")
         # Search unreadable, stored slug answers 200 with an empty record: never read, so
         # unknown. Reading canApply's absence as False closed the req.
-        real_resolve, real_local = resolve, local_path
-        resolve, local_path = (lambda jr: (None, False)), (lambda jr: "/job/X/Y_JR2620896")
+        real_resolve, real_local = resolve_ex, local_path
+        resolve_ex, local_path = (lambda jr: (None, False, False)), (lambda jr: "/job/X/Y_JR2620896")
         try:
             for body, want in (({"jobPostingInfo": {"title": "Senior Engineer"}}, "UNKNOWN"),
                                ({"jobPostingInfo": {"canApply": False}}, "CLOSED")):
@@ -311,11 +362,42 @@ def _selftest():
                     bad += 1
                     print(f"  FAIL stored-slug record {body} read as {got}, want {want}")
         finally:
-            resolve, local_path = real_resolve, real_local
+            resolve_ex, local_path = real_resolve, real_local
     finally:
         _req = real
+    # A 429 is returned at once. A retry here is a request the Workday gate never sees.
+    import io
+    attempts = []
+
+    def _throttled(request, timeout=0, context=None):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(request.full_url, 429, "Too Many", {}, io.BytesIO(b""))
+        return io.BytesIO(b"{}")
+
+    real_open = urllib.request.urlopen
+    urllib.request.urlopen = _throttled
+    try:
+        got = _req("https://x.wd5.myworkdayjobs.com/wday/cxs/x/S/jobs", data={})
+    finally:
+        urllib.request.urlopen = real_open
+    if got[:2] != (False, 429) or len(attempts) != 1:
+        bad += 1
+        print(f"  FAIL a 429 must return at once, unretried: {got[:2]}, {len(attempts)} attempt(s)")
+
+    class _Hdr(dict):
+        def get(self, k, d=None):
+            return super().get(k.lower(), d)
+
+    class _Err:
+        headers = _Hdr({"cf-mitigated": "challenge"})
+
+    if not is_bot_challenge(_Err()) or is_bot_challenge(type("E", (), {"headers": _Hdr()})()):
+        bad += 1
+        print("  FAIL is_bot_challenge must key on the cf-mitigated header")
+
     print(f"nvidia-liveness selftest: {len(cases)} home-remote cases + {len(walks) + 2} search "
-          f"cases, {bad} failure(s)")
+          f"cases + 2 throttle cases, {bad} failure(s)")
     return 1 if bad else 0
 
 
@@ -341,7 +423,8 @@ if __name__ == "__main__":
                 home = _location.load().home_display
                 hr = r.get("home_remote")
                 print("        HOME-REMOTE: %s  | all locations: %s"
-                      % ("YES (workable remotely from %s)" % home if hr
+                      % ("UNKNOWN (detail record not read; retry later)" if r.get("detail_read") is False
+                         else "YES (workable remotely from %s)" % home if hr
                          else "UNKNOWN (state-scoped remote; set a home state in config/location.json)"
                          if hr is None else "NO (no remote option covering %s)" % home,
                          ", ".join([r.get("location", "?")] + (r.get("additionalLocations") or [])) or "?"))

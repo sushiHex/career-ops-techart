@@ -137,7 +137,9 @@ const args = guardArgs({
 
 if (args.has('--release')) {
   const arg = args.value('--release');
-  if (!/^\d{1,3}$/.test(arg)) {
+  // Three digits is the floor, not the width: report numbers passed 999 on 2026-10-25,
+  // and a `\d{1,3}` check refused to release every sentinel from 1000 on (2026-11-17).
+  if (!/^\d+$/.test(arg)) {
     process.stderr.write('Usage: node reserve-report-num.mjs --release <NNN>\n');
     process.exit(1);
   }

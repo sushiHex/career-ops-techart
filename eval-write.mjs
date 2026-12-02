@@ -28,7 +28,7 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync, unlinkSync, existsSync, copyFileSync } from 'fs';
 import { basename, join } from 'path';
 import { trackerPath, columnsOf, trackerRows, setCell, reportFileOf, normalizeStatus } from './tracker-rows.mjs';
-import { applyModel, loadPrefs, normaliseArrangement, computeBase } from './score-model.mjs';
+import { applyModel, loadPrefs, normaliseArrangement, computeBase, isNearCommute } from './score-model.mjs';
 import { parseScores } from './audit-scores.mjs';
 import { reqLabel } from './req-id-core.mjs';
 import { extractJobId, companyKey } from './role-matcher.mjs';
@@ -232,7 +232,7 @@ ${verdict}
 \`\`\`yaml
 num: ${N}
 writer: eval-write
-company: "${q(p.company)}"
+${p.posted ? `posted: ${p.posted}\n` : ''}company: "${q(p.company)}"
 role: "${q(p.title)}"
 slug: ${p.slug}
 url: ${p.url}
@@ -532,9 +532,21 @@ function renderScored(p, N, file) {
   // A known arrangement (stated in the JD or established for the org) is passed through
   // rather than re-derived from the location string, which reads "unknown" (x1) for an
   // office address and so overstated every onsite role it could not parse.
-  const m = applyModel(Math.round(base * 1000) / 1000, {
+  // Full precision, exactly what apply-model replays: rounding base to 3 places first put
+  // a final of 3.945 at 3.94 here and 3.95 there, a tenth apart on the tracker (Codex
+  // review, 2026-11-17).
+  // Near commute is decided here, from the packet's structured location, and persisted;
+  // replays only read the key (score-model.mjs persistedNearCommute). A packet may set
+  // `near_commute` itself to overrule the place match.
+  if (p.near_commute != null && typeof p.near_commute !== 'boolean') {
+    throw new Error(`${p.slug}: near_commute must be true or false`);
+  }
+  const nearCommute = p.near_commute ?? (['onsite', 'hybrid'].includes(normaliseArrangement(p.arrangement))
+    && isNearCommute(p.location || ''));
+  const m = applyModel(base, {
     text: `${compText}\nlocation: "${p.location || ''}"\n`,
     company: p.company, role: p.title, prefs, arrangement: p.arrangement, match: p.match_w_cv,
+    nearCommute,
   });
 
   const md = `# ${N} - ${p.company} - ${p.title}
@@ -564,7 +576,7 @@ ${p.body}
 | base | ${m.base.toFixed(2)} |
 | compFactor | ×${m.compFactor.toFixed(3)} |
 | prefFactor | ×${m.prefFactor.toFixed(3)}${m.damped ? ' (title de-prioritised)' : ''} |
-| arrFactor (${m.arrangement}) | ×${m.arrFactor.toFixed(3)} |
+| arrFactor (${m.arrangement}${m.nearCommute ? ', near commute' : ''}) | ×${m.arrFactor.toFixed(3)} |
 | **final** | **${m.final.toFixed(2)}** |
 
 ${p.recommendation}
@@ -574,7 +586,7 @@ ${p.recommendation}
 \`\`\`yaml
 num: ${N}
 writer: eval-write
-company: "${p.company}"
+${p.posted ? `posted: ${p.posted}\n` : ''}company: "${p.company}"
 role: "${p.title}"
 slug: ${p.slug}
 url: ${p.url}
@@ -582,7 +594,7 @@ date: ${DATE}
 track: ${p.track || 'ai-ml'}
 live: true
 location_final: "${(p.location || '').replace(/"/g, "'")}${LOC_SEP}${p.location_why}"
-in_bounds: ${p.location_verdict === 'pass'}
+in_bounds: ${p.location_verdict === 'pass' ? 'true' : 'unknown'}
 legitimacy: "LIVE (verified)"
 verification_depth: ${p.verification_depth}
 scores:
@@ -597,6 +609,7 @@ scores:
 final: ${m.final.toFixed(2)}
 location_verdict: ${p.location_verdict}
 arrangement: ${m.arrangement}
+near_commute: ${m.nearCommute}
 comp_posted: "${p.comp?.posted || 'not published'}"
 comp_basis: ${compBasis}${p.comp?.basis_why ? `\ncomp_basis_why: "${String(p.comp.basis_why).replace(/"/g, "'")}"` : ''}${compText ? `\n${compText}` : ''}
 gate: "${p.gate.replace(/"/g, "'")}"

@@ -32,8 +32,10 @@
  *
  * 5. arrFactor — remote outranks hybrid, expressed by damping hybrid rather than
  *    boosting remote. Identical relative gap; boosting remote would lift 96 of 142
- *    rows and just lower the effective cutoff. Onsite stays at 1.0: arrangement is
- *    a proxy for commute, and a 14-mile onsite beats a 35-mile hybrid.
+ *    rows and just lower the effective cutoff. Onsite takes twice the hybrid damp,
+ *    and a place in config/location.json `near_commute` takes one step less
+ *    (a short commute beats a long one), so a near-zone onsite ranks
+ *    with a far hybrid.
  *
  * PREFERENCE IS NOT A GATE. None of these rescue a role that fails a hard
  * constraint (no-relocation, liveness). They reorder roles that already clear them.
@@ -41,8 +43,8 @@
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import yaml from 'js-yaml';
 import { parseScores } from './score-parser.mjs';
+import yaml from 'js-yaml';
 
 // --- the candidate, from config/profile.yml ----------------------------------
 //
@@ -471,7 +473,8 @@ export function reportModelText(text) {
     : (posted && posted !== 'not published' && basis === 'total') ? posted : '';
   const match = parseScores(text)?.match_w_cv;
   const fitLine = match == null ? '' : `match_w_cv: ${match}\n`;
-  return `${fitLine}comp_total_est: "${compLine}"\nlocation: "${locRaw.split(sep)[0].trim()}"\n`;
+  const nearLine = persistedNearCommute(text) ? 'near_commute: true\n' : '';
+  return `${fitLine}comp_total_est: "${compLine}"\nlocation: "${locRaw.split(sep)[0].trim()}"\n${nearLine}`;
 }
 
 /**
@@ -504,9 +507,57 @@ export function persistedArrangement(text) {
   return v === '' ? undefined : v;
 }
 
-export function arrFactor(arr, o = MODEL) {
-  if (arr === 'hybrid') return o.HYBRID_DAMP;
-  if (arr === 'onsite') return o.ONSITE_DAMP;
+// A short commute counts one step lighter: onsite inside the NEAR zone takes the hybrid damp, hybrid there is neutral.
+//
+// The verdict is decided ONCE, by eval-write from the packet's structured location, and
+// persisted as `near_commute: true` in the Machine Summary; every replay reads that key and
+// nothing else. The first version derived it from report prose on every replay and failed
+// both ways (Codex, 2026-11-21): eval-write's location_final joins place and reason with the
+// same separator a location can contain, so the writer saw "Capital City, ST -- Springfield, ST"
+// at 4.00 and replay saw "Los Angeles, CA" at 3.88; and prose names offices the role is not
+// at ("the Springfield openings are for other occupations", "~25mi from the office"). This is the
+// `arrangement:` lesson again: what the second reader cannot see, the first must persist.
+// An absent key is false, so a report written before the rule keeps its old factor until
+// someone with the posting in hand sets it.
+export function persistedNearCommute(text) {
+  const m = summaryScope(text).match(/^[ \t]*near_commute:[ \t]*(.*)$/m);
+  if (!m) return false;
+  const v = m[1].replace(/\s+#.*$/, '').trim().replace(/^(["'])(.*)\1$/, '$2').trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false' || v === '') return false;
+  throw new Error(`unrecognised near_commute ${JSON.stringify(m[1])}`);
+}
+
+// The zone is the candidate's: `near_commute.signals` in the location policy (User Layer),
+// found exactly where location-core finds it. Only the WRITER reads it; a replay never does.
+const nearCache = new Map();
+export function loadNearCommute(path = join(CONFIG_DIR, 'location.json')) {
+  if (nearCache.has(path)) return nearCache.get(path);
+  let signals = [];
+  if (existsSync(path)) {
+    const raw = JSON.parse(readFileSync(path, 'utf8'))?.near_commute?.signals;
+    if (raw != null && (!Array.isArray(raw) || raw.some(s => typeof s !== 'string' || !s.trim()))) {
+      throw new Error('near_commute.signals must be a list of place names');
+    }
+    signals = raw || [];
+  }
+  nearCache.set(path, signals);
+  return signals;
+}
+
+// Read against a STRUCTURED posting location (the packet's), never against prose. Any
+// option naming a near place counts. Known limit: "Springfield (onsite) | Capital City (hybrid)"
+// with a role-level hybrid takes Springfield's distance with Capital City's schedule; a packet can set
+// `near_commute` explicitly to overrule.
+export function isNearCommute(locText, signals = loadNearCommute()) {
+  if (!locText || !signals.length) return false;
+  return signals.some(s => new RegExp('(?<![A-Za-z])' + s.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
+    '(?![A-Za-z])', 'i').test(locText));
+}
+
+export function arrFactor(arr, o = MODEL, near = false) {
+  if (arr === 'hybrid') return near ? 1 : o.HYBRID_DAMP;
+  if (arr === 'onsite') return near ? o.HYBRID_DAMP : o.ONSITE_DAMP;
   return 1;   // remote, and unknown (never penalise an unclassified location)
 }
 
@@ -543,7 +594,11 @@ export function applyModel(base, ctx, o = MODEL) {
   const cf = cv.factor;
   const { factor: pf, pref, damped } = prefFactor(ctx.company || '', ctx.role || '', ctx.prefs || [], o);
   const arr = normaliseArrangement(ctx.arrangement) ?? arrangement(locationText(ctx.text || ''));
-  const af = arrFactor(arr, o);
+  if (ctx.nearCommute != null && typeof ctx.nearCommute !== 'boolean') {
+    throw new Error(`nearCommute must be a boolean, got ${JSON.stringify(ctx.nearCommute)}`);
+  }
+  const near = ctx.nearCommute ?? persistedNearCommute(ctx.text || '');
+  const af = arrFactor(arr, o, near);
   const match = ctx.match ?? parseScores(ctx.text || '')?.match_w_cv;
   if (match != null && (!Number.isFinite(match) || match < 0 || match > 5)) {
     throw new Error('Skills fit must be a finite number from 0 to 5');
@@ -555,6 +610,6 @@ export function applyModel(base, ctx, o = MODEL) {
     base, final: Math.round(final * 100) / 100,
     compFactor: cf, prefFactor: pf, arrFactor: af,
     skillsFit: match ?? null, fitFactor, uncappedFinal, fitLimited: final < uncappedFinal,
-    band, pref, damped, arrangement: arr, compStatus: cv.status,
+    band, pref, damped, arrangement: arr, nearCommute: near, compStatus: cv.status,
   };
 }

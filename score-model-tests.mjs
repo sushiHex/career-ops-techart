@@ -198,6 +198,52 @@ t('arrangement: remote is the neutral 1.0, so the ranking never inflates a score
 t('arrangement: unknown is never penalised (absence of evidence is not onsite)', () =>
   M.arrFactor('unknown') === 1 ? true : `unknown ${M.arrFactor('unknown')}`);
 
+// A short commute beats a long one. A near-zone desk ranks above a
+// far one and never above remote. The verdict is a persisted boolean (eval-write decides it
+// from the packet); replays read the key and never the prose.
+const NEAR = ['Springfield', 'Shelbyville', 'Ogden, ST'];
+const nearRun = (arr, near) => applyModel(4.0, { text: 'location: "Somewhere, CA"', arrangement: arr, nearCommute: near });
+t('near commute: near onsite beats far onsite, and stays below remote', () => {
+  const irv = nearRun('onsite', true).final, la = nearRun('onsite', false).final, rem = nearRun('remote', false).final;
+  if (!(irv > la)) return `near ${irv} !> far ${la}`;
+  if (!(rem > irv)) return `remote ${rem} !> near onsite ${irv}`;
+  return true;
+});
+t('near commute: near hybrid beats far hybrid, and never exceeds remote', () => {
+  const irv = nearRun('hybrid', true).final, la = nearRun('hybrid', false).final, rem = nearRun('remote', false).final;
+  if (!(irv > la)) return `near ${irv} !> far ${la}`;
+  if (irv > rem) return `near hybrid ${irv} > remote ${rem}`;
+  return true;
+});
+t('near commute: whole-word place match ("Ogden, ST" is not "Ogdenburg", "Springfield" is not "Springfieldton")', () => {
+  if (M.isNearCommute('Ogdenburg, NY', NEAR)) return 'Ogdenburg read as near';
+  if (M.isNearCommute('Springfieldton, PA', NEAR)) return 'Springfieldton read as near';
+  if (!M.isNearCommute('Far City, ST; Springfield, ST', NEAR)) return 'multi-site Springfield not near';
+  return M.isNearCommute('ogden, st', NEAR) ? true : 'case-insensitive match failed';
+});
+// Regression (Codex, 2026-11-21): the first version derived near from report prose on every
+// replay. Prose names offices the role is not at ("the Springfield openings are for other
+// occupations", "~25mi from the office"), so an unkeyed report must never read as near.
+t('near commute: prose naming an OC city does not make a report near; only the key does', () => {
+  const prose = '## Machine Summary\n```yaml\nlocation_final: "Faraway City -- the Springfield openings are other occupations"\narrangement: onsite\n```\n';
+  if (M.persistedNearCommute(prose)) return 'unkeyed prose read as near';
+  const keyed = prose.replace('arrangement: onsite', 'arrangement: onsite\nnear_commute: true');
+  return M.persistedNearCommute(keyed) ? true : 'persisted key not read';
+});
+// Regression (Codex, 2026-11-21): eval-write saw "Capital City, ST -- Springfield, ST" (4.00) while
+// replay split at the separator and saw "Los Angeles, CA" (3.88). Writer and replay must agree.
+t('near commute: an eval-write report replays to the final it was written with', () => {
+  const written = applyModel(4.0, { text: 'location: "Los Angeles, CA -- Irvine, CA"\n', arrangement: 'hybrid', nearCommute: true });
+  const report = '## Machine Summary\n```yaml\nwriter: eval-write\nlocation_final: "Los Angeles, CA -- Irvine, CA -- why"\n' +
+    'arrangement: hybrid\nnear_commute: true\n```\n';
+  const replay = applyModel(4.0, { text: reportModelText(report), arrangement: M.persistedArrangement(report) });
+  return replay.final === written.final ? true : `written ${written.final}, replayed ${replay.final}`;
+});
+t('near commute: a malformed key throws rather than reading as either answer', () => {
+  try { M.persistedNearCommute('near_commute: yes please\n'); } catch { return true; }
+  return 'malformed near_commute accepted';
+});
+
 // Regression: "onsites?" in the travel cue matched the bare word "onsite", so a location
 // reading simply "Onsite role." fell through to unknown and dodged the onsite damp.
 t('arrangement: a plain "Onsite role." classifies as onsite, not unknown', () =>

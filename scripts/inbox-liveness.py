@@ -1157,6 +1157,10 @@ def main():
     a = ap.parse_args()
     if a.selftest:
         return _selftest()
+    # This tool borrows workday-sweep's walker. Without the gate its requests bypass the
+    # pacing and the cool-down, and it would ask a host the sweep was just told to leave
+    # alone. A cooling host then reads as NOT READ here, which holds its rows open.
+    workday().open_gate()
 
     live, closed, unknown = sweep(quiet=a.json)
     # The unknown bucket is the COVERAGE GAP, so report it as one. Grouping by reason is
