@@ -907,7 +907,10 @@ def classify(name, prov, slug, live, dirty, info, blocked):
     blind = sorted(dirty - blocked)
     gap = sorted(dirty & blocked)
     stated = info.get("stated")
-    seeded = bool(info.get("seed") and prov and live
+    # Only a seed that answered with postings proves its board; a seed that failed leaves
+    # the probe's guess unproven, even when the guess reuses the seed's slug on another
+    # provider (review, PR 6).
+    seeded = bool(info.get("seed") and info["seed"].get("live") and prov and live
                   and info["seed"]["slug"] == slug)
     rec = dict(company=name, provider=prov, slug=slug, live=live, stated=stated,
                seeded=seeded, blocked=gap, unanswered=blind,
@@ -1385,6 +1388,17 @@ def _selftest():
                 "Acme Robotics", p, s, n, d, i, set())["seeded"]:
             bad += 1
             print(f"  FAIL a seeded board must win over a name guess, got {p}/{s} {n}")
+        # A seed that FAILED proves nothing: the probe finding the same slug on another
+        # provider is still a guess.
+        prior_get = globals()["get"]
+        globals()["get"] = fake_get({"boards-api.greenhouse.io/v1/boards/acmebots/": (404, "{}"),
+                                     "api.lever.co/v0/postings/acmebots": (200, json.dumps(
+                                         [{"text": "Staff AI Engineer"}]))})
+        p, s, n, d, i = probe("Acmebots", {company_key("Acmebots"): [("greenhouse", "acmebots")]})
+        if p == "lever" and classify("Acmebots", p, s, n, d, i, set())["seeded"]:
+            bad += 1
+            print("  FAIL a failed seed must not prove a board another provider answered")
+        globals()["get"] = prior_get
         p, s, n, d, i = probe("Acme Robotics")
         if (p, s) != ("greenhouse", "acmerobotics"):
             bad += 1

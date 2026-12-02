@@ -113,10 +113,10 @@ const (
 
 // colDef describes one optional column for the picker UI.
 type colDef struct {
-	id     ColumnID
-	header string
-	hint   string
-	width  int
+	id          ColumnID
+	header      string
+	hint        string
+	width       int
 	onByDefault bool
 }
 
@@ -129,10 +129,10 @@ var optionalCols = []colDef{
 	{ColLastContact, "LAST", "", 10, false},
 }
 
-var statusOptions = []string{"Evaluated", "Applied", "Responded", "Interview", "Offer", "Rejected", "Discarded", "SKIP"}
+var statusOptions = []string{"Evaluated", "Applied", "Responded", "Interview", "Offer", "Rejected", "Discarded", "Closed", "SKIP"}
 
 // statusGroupOrder defines display order for grouped view.
-var statusGroupOrder = []string{"interview", "offer", "responded", "applied", "evaluated", "skip", "rejected", "discarded"}
+var statusGroupOrder = []string{"interview", "offer", "responded", "applied", "evaluated", "skip", "rejected", "discarded", "closed"}
 
 // PipelineModel implements the career pipeline dashboard screen.
 type PipelineModel struct {
@@ -1311,7 +1311,7 @@ func (m PipelineModel) renderPreview() string {
 // plus the tracker notes holding the reason. Returns "" for apps still in play.
 func previewOutcome(app model.CareerApplication) string {
 	switch data.NormalizeStatus(app.Status) {
-	case "discarded", "skip", "rejected":
+	case "discarded", "skip", "rejected", "closed":
 	default:
 		return ""
 	}
@@ -1469,6 +1469,7 @@ func (m PipelineModel) statusColorMap() map[string]lipgloss.Color {
 		"skip":      m.theme.Red,
 		"rejected":  m.theme.Subtext,
 		"discarded": m.theme.Subtext,
+		"closed":    m.theme.Subtext,
 	}
 }
 
@@ -1537,6 +1538,8 @@ func statusLabel(norm string) string {
 		return "Rejected"
 	case "discarded":
 		return "Discarded"
+	case "closed":
+		return "Closed"
 	default:
 		return norm
 	}

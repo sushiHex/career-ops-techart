@@ -168,6 +168,10 @@ class Gate:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(disk, f, indent=1, sort_keys=True)
         os.replace(tmp, self.state_path)
+        # Saved. A host stays dirty only until its record is on disk; kept dirty, a later
+        # save would write this run's old record over a refusal another client recorded
+        # since (review, PR 20).
+        self.dirty.clear()
 
     def cooling_until(self, host):
         """Epoch seconds until which `host` must not be asked, or 0."""
@@ -510,6 +514,16 @@ def _selftest():
           and read_state(state).get(host_of(B), {}).get("sites"))
     ga.close()
     gb.close()
+    # ...and a host this run saved earlier is not rewritten by a later, unrelated save.
+    reset()
+    g1, g2 = gate(lambda u, d=None: (True, 200, {}), c6), gate(refuse_a, c6)
+    g1.mark_complete(host_of(A), A)           # g1 saves A as clean
+    g2.request(A + "/jobs")                    # g2 records A refused
+    g1.mark_complete(host_of(B), B)           # g1 saves B; A must keep g2's refusal
+    check("an earlier save is not replayed over another client's later refusal",
+          read_state(state).get(host_of(A), {}).get("until", 0) > c6.t)
+    g1.close()
+    g2.close()
 
     # 8. An unreadable cool-down file stops the run; it never opens every host.
     with open(state, "w", encoding="utf-8") as f:

@@ -484,7 +484,7 @@ func ComputeMetrics(apps []model.CareerApplication) model.PipelineMetrics {
 		if app.HasPDF {
 			m.WithPDF++
 		}
-		if status != "skip" && status != "rejected" && status != "discarded" {
+		if status != "skip" && status != "rejected" && status != "discarded" && status != "closed" {
 			m.Actionable++
 		}
 	}
@@ -521,6 +521,8 @@ func NormalizeStatus(raw string) string {
 		return "applied"
 	case strings.Contains(s, "rejected") || strings.Contains(s, "rechazado") || s == "rechazada":
 		return "rejected"
+	case s == "closed":
+		return "closed"
 	case strings.Contains(s, "discarded") || strings.Contains(s, "descartado") || s == "descartada" || s == "cerrada" || s == "cancelada" ||
 		strings.HasPrefix(s, "duplicado") || strings.HasPrefix(s, "dup"):
 		return "discarded"
@@ -638,8 +640,10 @@ func StatusPriority(status string) int {
 		return 6
 	case "discarded":
 		return 7
-	default:
+	case "closed":
 		return 8
+	default:
+		return 9
 	}
 }
 
@@ -667,7 +671,7 @@ func ComputeProgressMetrics(apps []model.CareerApplication) model.ProgressMetric
 		if norm == "offer" {
 			pm.TotalOffers++
 		}
-		if norm != "skip" && norm != "rejected" && norm != "discarded" {
+		if norm != "skip" && norm != "rejected" && norm != "discarded" && norm != "closed" {
 			pm.ActiveApps++
 		}
 	}
