@@ -3200,6 +3200,21 @@ try {
   if (threwLoc && threwHo) pass('a first page that did not apply this location or the home-office filter is refused');
   else fail(`search echo: location refused=${threwLoc}, home-office refused=${threwHo}`);
 
+  // A 429 on a LATER page keeps the rows read so far and stops the remaining searches;
+  // it used to be folded into a truncation and the next location was asked anyway.
+  const asked = [];
+  const midRefused = await apple.fetch({ ...entry, apple_remote: false, apple_locations: ['culver-city-CUL', 'springfield-SPR'] }, serve((p) => {
+    asked.push(`${p.loc}:${p.page}`);
+    if (p.loc === 'culver-city-CUL' && p.page === 2) throw Object.assign(new Error('HTTP 429'), { status: 429, retryAfterMs: 1 });
+    return { rows: p.loc === 'culver-city-CUL' ? twenty : rowsOf(420000000, 3, 'Springfield'), total: 40 };
+  }));
+  if (midRefused.length === 20 && !asked.some((a) => a.startsWith('springfield-SPR'))
+      && /stopped after a 429; 1 search\(es\) not run/.test(midRefused.truncated || '')) {
+    pass('a 429 on a later page keeps its rows and stops the remaining searches');
+  } else {
+    fail(`mid-walk 429: ${midRefused.length} rows, asked ${asked.join(',')}, truncated=${midRefused.truncated}`);
+  }
+
   const typo = await apple.fetch({ ...entry, apple_locations: ['culver-city-CUL', 'irvine-IRVINE'] }, serve((p) => {
     if (p.loc === 'irvine-IRVINE') return page([], 0, { codes: [] });
     return p.page === 1 ? { rows: twenty.slice(0, 3), total: 3 } : undefined;

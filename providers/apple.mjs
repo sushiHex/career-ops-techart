@@ -228,6 +228,9 @@ export async function walkSearch(ctx, search, { maxPages = MAX_PAGES, pauseMs = 
   let total = null;
   let truncated = null;
   let malformed = 0;
+  // A refusal on a LATER page keeps the rows already read but must still stop the
+  // remaining searches, so it is reported apart from an ordinary truncation.
+  let rateLimited = false;
   for (let page = 1; ; page++) {
     if (page > maxPages) {
       truncated = `TRUNCATED at ${maxPages} pages: ${rows.length} of ${total}`;
@@ -240,6 +243,7 @@ export async function walkSearch(ctx, search, { maxPages = MAX_PAGES, pauseMs = 
     } catch (err) {
       if (page === 1) throw err;
       truncated = `page ${page} failed (${/** @type {any} */ (err).message}): ${rows.length} of ${total}`;
+      rateLimited = /** @type {any} */ (err)?.status === 429;
       break;
     }
     if (!parsed) {
@@ -276,7 +280,7 @@ export async function walkSearch(ctx, search, { maxPages = MAX_PAGES, pauseMs = 
   }
   if (!truncated && rows.length < total) truncated = `served ${rows.length} of ${total}`;
   if (malformed) truncated = [truncated, `${malformed} malformed row(s) skipped`].filter(Boolean).join('; ');
-  return { rows, total, truncated };
+  return { rows, total, truncated, rateLimited };
 }
 
 /** @type {Provider} */
@@ -303,7 +307,7 @@ export default {
     for (const [i, s] of searches.entries()) {
       if (i > 0 && pauseMs) await sleep(pauseMs);
       try {
-        const { rows, total, truncated } = await walkSearch(ctx, s, { pauseMs });
+        const { rows, total, truncated, rateLimited } = await walkSearch(ctx, s, { pauseMs });
         read++;
         for (const r of rows) {
           const key = String(r.positionId);
@@ -313,6 +317,10 @@ export default {
         }
         if (truncated) problems.push(`${label(s)} ${truncated}`);
         if (process.env.APPLE_PROVIDER_DEBUG) console.error(`apple: ${label(s)} ${rows.length}/${total}`);
+        if (rateLimited) {
+          problems.push(`stopped after a 429; ${searches.length - i - 1} search(es) not run`);
+          break;
+        }
       } catch (err) {
         firstError ||= err;
         problems.push(`${label(s)} UNREADABLE: ${/** @type {any} */ (err).message}`);
