@@ -12,6 +12,7 @@
 // and omitted for the unbounded "30+ Days Ago" form.
 
 import { PLACEHOLDER_RE } from '../location-core.mjs';
+import { coolingUntil, recordRefusal, isRefusal } from './_workday_gate.mjs';
 
 const PAGE_SIZE = 20;
 // Safety cap on the walk. NVIDIA's board is about 2000 postings (measured 2026-09-20),
@@ -50,6 +51,12 @@ export async function fetchJsonBackoff(ctx, url, opts, delays = RETRY_DELAYS_MS,
     try {
       return await ctx.fetchJson(url, opts);
     } catch (err) {
+      // A bot challenge is never retried: a retry meets the same page and adds to the
+      // traffic that drew it. A plain 429 or 503 is a real rate limit and is waited out,
+      // inside the board's retry budget; one that outlasts it is recorded as a refusal by
+      // fetch(). The Python sweep is stricter on purpose and treats every 429 as a
+      // refusal, because its volume per board is far higher than this scan's.
+      if (err?.challenge) throw err;
       // Any other status is a real miss and propagates to the caller.
       if ((err?.status !== 429 && err?.status !== 503) || attempt >= delays.length) throw err;
       const wait = Math.min(err.retryAfterMs ?? delays[attempt], RETRY_AFTER_CAP_MS);
@@ -108,7 +115,7 @@ async function resolveMultiLocationPostings(jobs, ep, ctx) {
   let cursor = 0;
   const workerCount = Math.min(DETAIL_CONCURRENCY, pending.length);
   await Promise.all(Array.from({ length: workerCount }, async () => {
-    while (cursor < pending.length) {
+    while (cursor < pending.length && !ep.refused) {
       const job = pending[cursor++];
       try {
         const detail = await fetchJsonBackoff(ctx, ep.detailBase + job._externalPath, {
@@ -123,8 +130,12 @@ async function resolveMultiLocationPostings(jobs, ep, ctx) {
           detail?.jobRequisitionLocation?.descriptor,
         ].map(s => String(s || '').trim()).filter(Boolean);
         if (options.length > 0) job.locations = [...new Set(options)];
-      } catch {
-        // Intentionally silent: an unresolved posting is `unknown`, not a drop.
+      } catch (err) {
+        // Intentionally quiet: an unresolved posting is `unknown`, not a drop. A refusal
+        // is different in one way: it ends the detail lookups for this board, because
+        // asking a host that has said stop for the next posting is how a throttle became
+        // a day-long challenge (2026-12-01).
+        if (isRefusal(err)) ep.refused = true;
       }
       if (cursor < pending.length) await sleep(DETAIL_PAUSE_MS);
     }
@@ -152,6 +163,31 @@ export default {
   async fetch(entry, ctx) {
     const ep = resolveEndpoint(entry);
     if (!ep) throw new Error(`workday: cannot derive CXS endpoint for ${entry.name}`);
+    // The cool-down the Python sweep keeps (scripts/_workday_gate.py) binds this scan too.
+    // A cooling host is NOT READ: it throws, so the board reports as failed, never empty.
+    const host = new URL(ep.api).host;
+    const gate = { path: ctx?.workdayStatePath };   // undefined falls back to the real file
+    const until = coolingUntil(host, gate);
+    if (until) {
+      const hours = ((until - Date.now() / 1000) / 3600).toFixed(1);
+      throw new Error(`workday: ${entry.name} NOT READ, ${host} refused an earlier run; cool-down ${hours} h left`);
+    }
+    try {
+      const jobs = await readBoard(entry, ctx, ep);
+      if (ep.refused) {
+        recordRefusal(host, gate);
+        console.error(`workday: ${entry.name} was refused during detail lookups; some locations are unresolved and ${host} is now in cool-down`);
+      }
+      return jobs;
+    } catch (err) {
+      if (isRefusal(err)) recordRefusal(host, gate);
+      throw err;
+    }
+  },
+};
+
+/** One board, walked and enriched. Split from `fetch` so the cool-down wraps all of it. */
+async function readBoard(entry, ctx, ep) {
     // resolveEndpoint builds a fresh object per call, so this budget is per board, per scan.
     ep.retryBudget = { ms: BOARD_RETRY_BUDGET_MS };
 
@@ -204,8 +240,7 @@ export default {
     await resolveMultiLocationPostings(jobs, ep, ctx);
     for (const job of jobs) delete job._externalPath;
     return jobs;
-  },
-};
+}
 
 /** An entry's `workday_facets` as CXS appliedFacets ({param: [ids]}), or {} for the whole
  *  board. Anything else throws: a malformed slice silently widening to the whole board is

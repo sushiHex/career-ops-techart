@@ -30,12 +30,28 @@ const completeness = (c) =>
  * fell through to a perfectly good table further down the same file.
  */
 export function parseScores(text) {
+  // A typographic minus (U+2212) is a minus. Hand-written June reports spell penalties
+  // "−1.0" in their tables, and `-?[\d.]+` read that as no number at all, so the penalty
+  // vanished whenever the table was the parse that won (2026-11-17: one report recorded
+  // 4.70 with a stated -1.0 dropped; 15 reports carry the spelling).
+  text = String(text ?? '').replace(/\u2212/g, '-')
+    // An en or em dash before a digit is a minus too: "red flags \u20130.4" read as +0.4 and
+    // raised base by 0.8 (Codex review, 2026-11-17). Folding the dash inside a range
+    // ("2.5\u20133.0") is harmless, since every shape reads the FIRST number either way.
+    .replace(/[\u2013\u2014][ \t]?(?=\d)/g, '-');
   const num = (s) => { const v = parseFloat(s); return Number.isFinite(v) ? v : null; };
+  // A value outside its scale is not a score, it is some other number the pattern caught:
+  // the prose shape read "comp (clears $250K" as comp 250 on several reports and "match 25"
+  // on one (2026-11-17), which made that candidate look complete, outrank nothing better,
+  // and push base above 5, so apply-model skipped the report and its row was never
+  // modelled. Dropping the value lets a real block win, or the report read as unscored.
+  const inScale = (f, v) => v === null || v === undefined
+    || (f === 'red_flags_adj' ? Math.abs(v) <= 5 : v >= 0 && v <= 5);
   const pick = (form, get) => {
     const o = { form };
     for (const f of FIELDS) {
       let v = null;
-      for (const a of ALIASES[f]) { v = get(a); if (v !== null && v !== undefined) break; }
+      for (const a of ALIASES[f]) { v = get(a); if (v !== null && v !== undefined && inScale(f, v)) break; v = null; }
       o[f] = v ?? null;
     }
     return o;
@@ -59,13 +75,16 @@ export function parseScores(text) {
   for (const m of text.matchAll(/scores:\s*\{([^}]*)\}/g)) {
     const b = m[1];
     candidates.push(pick('inline', (k) => {
-      const x = b.match(new RegExp(`['"]?${k}['"]?\\s*:\\s*(-?[\\d.]+)`, 'i')); return x ? num(x[1]) : null;
+      // Whole keys only: `score` matched the tail of `comp_score` (Codex review, 2026-11-17).
+      const x = b.match(new RegExp(`(?<![\\w])['"]?${k}['"]?\\s*:\\s*(-?[\\d.]+)`, 'i')); return x ? num(x[1]) : null;
     }));
   }
 
   // 3. Markdown table:  | match_w_cv | 4.2 |
   candidates.push(pick('table', (k) => {
-    const x = text.match(new RegExp(`\\|\\s*\\**${k}\\**[^|]*\\|\\s*\\**\\s*(-?[\\d.]+)`, 'i')); return x ? num(x[1]) : null;
+    // The label must END the key: `| comp_basis | 3 |` was read as comp 3. A trailing
+    // qualifier such as "comp (vs tech-art range)" still matches (Codex review, 2026-11-17).
+    const x = text.match(new RegExp(`\\|\\s*\\**${k}(?![\\w])\\**[^|]*\\|\\s*\\**\\s*(-?[\\d.]+)`, 'i')); return x ? num(x[1]) : null;
   }));
 
   // 4. Loose key/value anywhere:  match_w_cv: 4.2   (outside any scores: block)

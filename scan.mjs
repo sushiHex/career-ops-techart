@@ -41,6 +41,7 @@ import { makeHttpCtx } from './providers/_http.mjs';
 import { buildSignals, decideLocations, effectiveLocationFilter } from './location-core.mjs';
 import { ROLE_ID_TOKEN_SRC } from './req-id-core.mjs';
 import { extractJobId, rowIdReader, idSetsProvablyDistinct, isGlobalId } from './role-matcher.mjs';
+import { loadLedger, recordBoard, saveLedger } from './board-seen.mjs';
 import { localDate } from './local-date.mjs';
 
 const parseYaml = yaml.load;
@@ -1057,6 +1058,9 @@ async function main() {
   // Titles vetoed by a NEGATIVE keyword — the class that can silently delete a
   // role the candidate actually wants. See the logging comment at the filter call.
   const titleVetoes = [];
+  // Every posting READ, before any filter, dated per board (board-seen.mjs): the evidence
+  // that tells a relisted req from a stale one on the dashboard's Age column.
+  const boardLedger = dryRun ? null : loadLedger();
   // Offers skipped because the company+role is already in the tracker. Logged
   // rather than silently dropped: the canonical key strips req ids, so two
   // distinct reqs sharing a title can collapse here, and that must stay visible.
@@ -1096,6 +1100,10 @@ async function main() {
         errors.push({ company: company.name, error: `incomplete board: ${jobs.truncated}` });
       }
       totalFound += jobs.length;
+      if (boardLedger) {
+        try { recordBoard(boardLedger, company.name, jobs.map(j => j.url), date, !jobs.truncated); }
+        catch { /* logging must never break a scan */ }
+      }
 
       for (const job of jobs) {
         const why = explainTitle(job.title);
@@ -1250,6 +1258,9 @@ async function main() {
   console.log(`Companies scanned:     ${summaryCompanies}`);
   if (summaryBoards > 0) console.log(`Job boards scanned:    ${summaryBoards}`);
   console.log(`Total jobs found:      ${totalFound}`);
+  if (boardLedger) {
+    try { saveLedger(boardLedger); } catch { /* logging must never break a scan */ }
+  }
   console.log(`Filtered by title:     ${totalFilteredTitle} removed`);
   if (titleVetoes.length > 0) {
     const byKeyword = new Map();

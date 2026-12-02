@@ -19,6 +19,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
+// No test reads or writes the real Workday cool-downs (providers/_workday_gate.mjs).
+process.env.WORKDAY_THROTTLE_STATE = join(tmpdir(), `wd-throttle-${process.pid}.json`);
 const QUICK = process.argv.includes('--quick');
 const NODE = process.execPath;
 
@@ -1533,6 +1535,30 @@ try {
     }
   }
 
+  // Report numbers passed 999; releasing a four-digit reservation must work (2026-11-17:
+  // a `\d{1,3}` check refused every --release from 1000 on). Releasing a slot with no
+  // sentinel is a no-op, so this touches nothing in the repo.
+  {
+    const r = guarded('reserve-report-num.mjs', ['--release', '98765'], ROOT);
+    if (r.code === 0) pass('reserve-report-num.mjs: --release accepts a number above 999');
+    else fail(`reserve-report-num.mjs --release 98765: exit ${r.code}, ${r.out.trim().slice(0, 120)}`);
+  }
+
+  // Closed rows are a record of past decisions: --apply must not rewrite them unless asked
+  // (2026-11-17: an unrelated preference change rewrote 11 June rows). Asserted on the
+  // SOURCE, since the write sits behind a full tracker and report corpus: the skip must
+  // come before the one setCell that writes the score.
+  {
+    const am = readFileSync(join(ROOT, 'apply-model.mjs'), 'utf-8');
+    const skip = am.indexOf('if (dead && !INCLUDE_CLOSED) continue;');
+    const write = am.indexOf("setCell(row.raw, colmap, 'score'");
+    if (skip > 0 && write > skip && /--include-closed/.test(am)) {
+      pass('apply-model.mjs: closed rows are skipped before the score write unless --include-closed');
+    } else {
+      fail(`apply-model.mjs: closed-row guard missing or after the write (skip ${skip}, write ${write})`);
+    }
+  }
+
   // A declared value flag, in both spellings, reaches the script. doctor --json only reads.
   // The two targets differ in whether cv.md exists, so a value dropped on the floor would
   // read the repo root for both and the two answers could not both hold.
@@ -1673,7 +1699,7 @@ try {
     // Both also read Workday liveness, and each closed live reqs on a one-page search or a
     // response with no canApply until it moved onto req-resolve's walker and reader.
     ['scripts/nvidia-liveness.py',
-      /nvidia-liveness selftest: \d+ home-remote cases \+ \d+ search cases, 0 failure\(s\)/],
+      /nvidia-liveness selftest: \d+ home-remote cases \+ \d+ search cases( \+ \d+ throttle cases)?, 0 failure\(s\)/],
     ['scripts/workday-peek.py', /0 failure\(s\)/],
     // select()'s own filters (live, home_remote, tracked, the floor boundary, and a
     // zero-scoring title rescued by an in-lane body) used to be pinned only by test 23's
@@ -1816,7 +1842,7 @@ try {
     mkdirSync(join(dir, 'reports'));
     const wd = (id) => `**URL:** https://acme.wd5.myworkdayjobs.com/External/job/Remote-USA/ML-Engineer_${id}\n`;
     writeFileSync(join(dir, 'reports', '1.md'), wd('JR1000101'));
-    writeFileSync(join(dir, 'reports', '2.md'), wd('JR1000202'));
+    writeFileSync(join(dir, 'reports', '2.md'), wd('JR1586590'));
     writeFileSync(join(dir, 'reports', '3.md'), '**URL:** https://beta.example/careers\n');
     writeFileSync(join(dir, 'reports', '4.md'), '**URL:** https://beta.example/careers\n');
     // Disjoint but NOT comparable: a Greenhouse id and a company-hosted id can be one posting.
@@ -1999,7 +2025,7 @@ try {
     const seen = loadSeenReqIds(tracker);
     const base = 'https://acme.wd5.myworkdayjobs.com/Site/job/US-CA-Santa-Clara/';
     const hit = seen.get(reqIdKey('NVIDIA', `${base}Senior-Technical-Marketing-Engineer---Example_JR1000731`));
-    const miss = seen.get(reqIdKey('NVIDIA', `${base}Senior-Technical-Marketing-Engineer---Example_JR1000732`));
+    const miss = seen.get(reqIdKey('NVIDIA', `${base}Senior-Technical-Marketing-Engineer---Example_JR1534100`));
     const decorated = seen.get(reqIdKey('NVIDIA (Omniverse) [REMOTE-US]', `${base}X_JR1000731`));
     if (hit?.num === '1' && !miss && decorated?.num === '1') {
       pass('scan dedups a tracked req by requisition id across a re-title and a changed URL');
@@ -3026,6 +3052,306 @@ try {
   else fail(`page bound: truncated=${capped.truncated}`);
 } catch (e) {
   fail(`google provider tests crashed: ${e.message}`);
+}
+
+// ── PROVIDERS: Apple (jobs.apple.com search page hydration data) ────
+
+console.log('\nProvider: apple (jobs.apple.com search page)');
+
+try {
+  const mod = await import(pathToFileURL(join(ROOT, 'providers/apple.mjs')).href);
+  const apple = mod.default;
+  const { parseSearchPage, toJob, walkSearch, searchUrl } = mod;
+  const { extractJobId, isGlobalId } = await import(pathToFileURL(join(ROOT, 'role-matcher.mjs')).href);
+
+  if (apple.id === 'apple') pass('apple.id is "apple"');
+  else fail(`apple.id is ${JSON.stringify(apple.id)}`);
+  if (apple.detect({ name: 'A', careers_url: 'https://jobs.apple.com/en-us/search' })
+      && apple.detect({ name: 'A', careers_url: 'https://jobs.apple.com/en-us/search?location=culver-city-CUL' })
+      && !apple.detect({ name: 'A', careers_url: 'https://jobs.apple.com' })
+      && !apple.detect({ name: 'A', careers_url: 'https://tracker.example/r/jobs.apple.com/en-us/search' })) {
+    pass('apple.detect() claims the search URL only, anchored at the host');
+  } else {
+    fail('apple.detect() routing is wrong');
+  }
+
+  // Saved fixture: the live page's own hydration encoding (2026-11-16), trimmed, ids fictional.
+  // Its third row is a retail pipeline row ("PIPE-<n>"), which Apple links by position id.
+  const fixture = readFileSync(join(ROOT, 'providers/fixtures/apple-search.html'), 'utf-8');
+  const fx = parseSearchPage(fixture);
+  if (fx && fx.total === 3 && fx.rows.length === 3 && fx.malformed === 0 && fx.page === 1
+      && fx.recognised.includes('CUL') && fx.homeOffice === false && fx.search === '') {
+    pass('parseSearchPage reads the saved page: rows, total, page and the echoed search');
+  } else {
+    fail(`parseSearchPage on the fixture returned ${JSON.stringify(fx && { total: fx.total, n: fx.rows.length, rec: fx.recognised })}`);
+  }
+  const fjobs = fx ? fx.rows.map((r) => toJob([r], 'Apple')) : [];
+  const fids = fjobs.map((j) => extractJobId(j.url));
+  if (fjobs.length === 3 && fids.every((id, i) => id === `apple:${fx.rows[i].positionId}` && isGlobalId(id))
+      && fjobs[2].url === 'https://jobs.apple.com/en-us/details/100000003/us-example-specialist') {
+    pass('every fixture row, the PIPE row included, yields a URL carrying its global apple: id');
+  } else {
+    fail(`fixture row ids: ${JSON.stringify(fids)} urls: ${JSON.stringify(fjobs.map((j) => j.url))}`);
+  }
+  const fj = fjobs[0];
+  if (fj && fj.url === 'https://jobs.apple.com/en-us/details/100000001-0670/example-software-engineer-tools'
+      && fj.location === 'Culver City' && fj.description === 'Summary of Example Software Engineer, Tools & more.'
+      && Number.isFinite(fj.postedAt)) {
+    pass('toJob builds the canonical detail URL, the place, the summary and the posting date');
+  } else {
+    fail(`toJob on the fixture returned ${JSON.stringify(fj)}`);
+  }
+  if (parseSearchPage('<html><body>Access denied</body></html>') === null) pass('a page with no hydration data is UNREADABLE (null), not empty');
+  else fail('parseSearchPage read a page with no hydration data as a result');
+
+  // Pages built in the live shape, echoing whatever search asked for them unless told not to.
+  const hyd = (obj) => `<script>window.__staticRouterHydrationData = JSON.parse(${JSON.stringify(JSON.stringify(obj))});</script>`;
+  const page = (rows, total, { page: pg = 1, codes = ['CUL'], homeOffice = false, search = '' } = {}) => hyd({
+    loaderData: { search: { searchResults: rows, totalRecords: total, page: pg, search,
+      filters: { locations: codes.map((code) => ({ code })), ...(homeOffice ? { homeOffice: true } : {}) } } } });
+  let threwErr = false;
+  try { parseSearchPage(hyd({ loaderData: { search: null }, errors: { search: { status: 500 } } })); } catch { threwErr = true; }
+  if (threwErr && parseSearchPage(page([], -1)) === null) pass('a router error for the search route throws, and a negative total is unreadable');
+  else fail('parseSearchPage accepted a router error or a negative total');
+
+  const row = (id, title, loc, { homeOffice = false } = {}) => ({
+    id, positionId: id.split('-')[0], postingTitle: title,
+    transformedPostingTitle: title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+    locations: [{ name: loc, level: 5 }], homeOffice, postDateInGMT: '2026-11-01T00:00:00Z',
+  });
+  const boston = row('300000001-0456', 'Gov Affairs', 'Boston', { homeOffice: true });
+  const culver = row('300000001-1960', 'Gov Affairs', 'Culver City');
+  const folded = toJob([boston, culver], 'Apple', new Set([culver.id]));
+  if (folded.url.includes('/300000001-1960/') && JSON.stringify(folded.locations) === JSON.stringify(['Culver City', 'Boston - Remote'])
+      && toJob([culver, boston], 'Apple').url.includes('/300000001-0456/')) {
+    pass('a folded role links the row an onsite search returned, else the lowest id, with every place an option');
+  } else {
+    fail(`multi-location fold returned ${JSON.stringify(folded)}`);
+  }
+
+  // The shared gate, on what the home-office pass emits: SoCal passes, elsewhere a person looks.
+  const lc = await import(pathToFileURL(join(ROOT, 'location-core.mjs')).href);
+  const sig = lc.buildSignals(lc.locationFilterFromPolicy(
+    lc.loadLocationPolicy(join(ROOT, 'presets', 'locations', 'california-socal.json'))));
+  const vSo = lc.decideLocations('Culver City - Remote', sig).verdict;
+  const vFar = lc.decideLocations('Boston - Remote', sig).verdict;
+  if (vSo === 'accept' && vFar === 'unknown') pass('the gate reads a SoCal home-office row as accept and a non-SoCal one as unknown');
+  else fail(`home-office gate verdicts: Culver City ${vSo}, Boston ${vFar}`);
+
+  // A fake fetchText: `fn(params)` answers each search URL; by default the page echoes it.
+  const serve = (fn) => ({
+    fetchText: async (url) => {
+      const u = new URL(url);
+      const p = { loc: u.searchParams.get('location'), page: Number(u.searchParams.get('page') || '1'),
+        remote: u.searchParams.get('homeOffice') === 'true', q: u.searchParams.get('search') || '' };
+      const out = fn(p);
+      if (out === undefined) throw Object.assign(new Error('HTTP 500'), { status: 500 });
+      if (typeof out === 'string') return out;
+      return page(out.rows, out.total, { page: p.page, codes: [p.loc.split('-').pop().toUpperCase()],
+        homeOffice: p.remote, search: p.q, ...out.echo });
+    },
+  });
+  const rowsOf = (base, n, loc = 'Culver City') => Array.from({ length: n }, (_, i) => row(`${base + i}-0670`, `Role ${base + i}`, loc));
+  const twenty = rowsOf(400000000, 20);
+  const CUL = { q: '', location: 'culver-city-CUL', remote: false };
+  const entry = { name: 'Apple', provider: 'apple', apple_pause_ms: 0, apple_locations: ['culver-city-CUL'] };
+  const jobs = await apple.fetch(entry, serve((p) => {
+    if (p.remote) return p.page === 1 ? { rows: [twenty[0], row('500000000-0157', 'Remote Role', 'Austin', { homeOffice: true })], total: 2 } : undefined;
+    return { 1: { rows: twenty, total: 21 }, 2: { rows: [row('400000099-0670', 'Last', 'Culver City')], total: 0 } }[p.page];
+  }));
+  if (jobs.length === 22 && !jobs.truncated) pass('apple.fetch walks every page to a short page and dedups across searches');
+  else fail(`apple.fetch returned ${jobs.length} jobs, truncated=${jobs.truncated}`);
+  if (jobs.find((j) => j.title === 'Remote Role')?.location === 'Austin - Remote') pass('the home-office pass marks its rows " - Remote"');
+  else fail('the home-office row lost its remote marker');
+  if (/homeOffice=true/.test(searchUrl({ q: '', location: 'united-states-USA', remote: true }, 2)) && /page=2/.test(searchUrl(CUL, 2))) {
+    pass('searchUrl asks for home-office postings and pages');
+  } else {
+    fail('searchUrl is wrong');
+  }
+
+  const walk = (fn, opts = {}) => walkSearch(serve(fn), CUL, { pauseMs: 0, ...opts });
+  // A total that under-reports: a full first page must not end the walk.
+  const under = await walk((p) => ({ 1: { rows: twenty, total: 20 }, 2: { rows: rowsOf(410000000, 5), total: 20 } }[p.page]));
+  if (under.rows.length === 25 && !under.truncated) pass('a full page at the reported total does not end the walk; only a short page does');
+  else fail(`under-reported total: ${under.rows.length} rows, truncated=${under.truncated}`);
+  // Past the end Apple answers totalRecords 0, so the first page's total must be the one kept.
+  const latched = await walk((p) => ({ 1: { rows: twenty, total: 45 }, 2: { rows: rowsOf(410000000, 5), total: 0 } }[p.page]));
+  if (/served 25 of 45/.test(latched.truncated || '')) pass('the total is latched from the first page, so a later page\'s 0 cannot pass a short walk');
+  else fail(`latched total: truncated=${latched.truncated}`);
+  const repeated = await walk((p) => (p.page <= 2 ? { rows: twenty, total: 60 } : undefined));
+  if (/page 2 repeated earlier rows: 20 of 60/.test(repeated.truncated || '')) pass('a page that repeats the last one stops the walk as repeated');
+  else fail(`repeated page: truncated=${repeated.truncated}`);
+  const dup = await walk((p) => ({ 1: { rows: twenty, total: 30 }, 2: { rows: [...twenty.slice(0, 5), ...rowsOf(410000000, 5)], total: 30 } }[p.page]));
+  if (dup.rows.length === 25 && /served 25 of 30/.test(dup.truncated || '')) pass('rows repeated within a walk are counted once toward the total');
+  else fail(`per-walk dedup: ${dup.rows.length} rows, truncated=${dup.truncated}`);
+  const bad = await walk(() => ({ rows: [twenty[0], { id: '400000001-0670', postingTitle: '', positionId: 'x', locations: [] }], total: 2 }));
+  if (bad.rows.length === 1 && /1 malformed row/.test(bad.truncated || '')) pass('a malformed row is skipped, never counted toward the total, and marks the walk');
+  else fail(`malformed row: ${bad.rows.length} rows, truncated=${bad.truncated}`);
+  const wrongPage = await walk((p) => (p.page === 1 ? { rows: twenty, total: 40 } : { rows: rowsOf(410000000, 20), total: 40, echo: { page: 1 } }));
+  if (/page 2 answered a different search \(answered page 1/.test(wrongPage.truncated || '')) pass('a page that answers a different page number is not accepted');
+  else fail(`page echo: truncated=${wrongPage.truncated}`);
+  let threwLoc = false;
+  try { await walk(() => ({ rows: twenty.slice(0, 3), total: 3, echo: { codes: ['IRV'] } })); } catch { threwLoc = true; }
+  let threwHo = false;
+  try {
+    await walkSearch(serve(() => ({ rows: twenty.slice(0, 3), total: 3, echo: { homeOffice: false } })),
+      { q: '', location: 'united-states-USA', remote: true }, { pauseMs: 0 });
+  } catch { threwHo = true; }
+  if (threwLoc && threwHo) pass('a first page that did not apply this location or the home-office filter is refused');
+  else fail(`search echo: location refused=${threwLoc}, home-office refused=${threwHo}`);
+
+  // A 429 on a LATER page keeps the rows read so far and stops the remaining searches;
+  // it used to be folded into a truncation and the next location was asked anyway.
+  const asked = [];
+  const midRefused = await apple.fetch({ ...entry, apple_remote: false, apple_locations: ['culver-city-CUL', 'springfield-SPR'] }, serve((p) => {
+    asked.push(`${p.loc}:${p.page}`);
+    if (p.loc === 'culver-city-CUL' && p.page === 2) throw Object.assign(new Error('HTTP 429'), { status: 429, retryAfterMs: 1 });
+    return { rows: p.loc === 'culver-city-CUL' ? twenty : rowsOf(420000000, 3, 'Springfield'), total: 40 };
+  }));
+  if (midRefused.length === 20 && !asked.some((a) => a.startsWith('springfield-SPR'))
+      && /stopped after a 429; 1 search\(es\) not run/.test(midRefused.truncated || '')) {
+    pass('a 429 on a later page keeps its rows and stops the remaining searches');
+  } else {
+    fail(`mid-walk 429: ${midRefused.length} rows, asked ${asked.join(',')}, truncated=${midRefused.truncated}`);
+  }
+
+  const typo = await apple.fetch({ ...entry, apple_locations: ['culver-city-CUL', 'irvine-IRVINE'] }, serve((p) => {
+    if (p.loc === 'irvine-IRVINE') return page([], 0, { codes: [] });
+    return p.page === 1 ? { rows: twenty.slice(0, 3), total: 3 } : undefined;
+  }));
+  if (typo.length === 3 && /irvine-IRVINE UNREADABLE: .*not recognised/.test(typo.truncated || '')) {
+    pass('an unrecognised location code is reported as a bad entry, never read as an empty office');
+  } else {
+    fail(`unrecognised location: ${typo.length} rows, truncated=${typo.truncated}`);
+  }
+
+  let threw = false;
+  try { await apple.fetch(entry, serve(() => '<html></html>')); } catch { threw = true; }
+  if (threw) pass('apple.fetch throws when no search could be read, instead of reporting no jobs');
+  else fail('apple.fetch read an unreadable board as empty');
+
+  const capped = await walk(() => ({ rows: twenty, total: 45 }), { maxPages: 1 });
+  if (/^TRUNCATED at 1 pages: 20 of 45/.test(capped.truncated || '')) pass('a walk that hits its page bound says TRUNCATED');
+  else fail(`page bound: truncated=${capped.truncated}`);
+} catch (e) {
+  fail(`apple provider tests crashed: ${e.message}`);
+}
+
+// ── PROVIDERS: willhire (Magnit talent portal, Apple contingent workforce) ──
+
+console.log('\nProvider: willhire (Magnit assignment list)');
+
+try {
+  const mod = await import(pathToFileURL(join(ROOT, 'providers/willhire.mjs')).href);
+  const wh = mod.default;
+  const { parseListPage, locationOption, walkQuery } = mod;
+  const ORIGIN = 'https://applecontingentworkforce.willhire.co';
+  const LABEL = 'Apple (Contingent Workforce, W2 hourly via Magnit)';
+
+  if (wh.id === 'willhire' && wh.detect({ name: 'W', careers_url: `${ORIGIN}/jobs` })
+      && !wh.detect({ name: 'W', careers_url: 'https://tracker.example/r/applecontingentworkforce.willhire.co/jobs' })) {
+    pass('willhire.detect() claims a <tenant>.willhire.co URL, anchored at the host');
+  } else {
+    fail('willhire.detect() routing is wrong');
+  }
+
+  const fixture = readFileSync(join(ROOT, 'providers/fixtures/willhire-jobs.html'), 'utf-8');
+  const fx = parseListPage(fixture, ORIGIN);
+  const c1 = fx?.cards.find((c) => c.id === '900001');
+  const c2 = fx?.cards.find((c) => c.id === '900002');
+  if (fx && fx.total === 2 && fx.cards.length === 2 && fx.carried === 2
+      && c1?.title === 'Example Pipeline Engineer (Remote)' && c1.location === 'Remote'
+      && c1.url === `${ORIGIN}/jobs/900001-example-engineer-remote`
+      && c2?.location === 'Springfield, California' && Number.isFinite(c2.postedAt)) {
+    pass('parseListPage reads the saved page: count, titles, links, places and posting dates');
+  } else {
+    fail(`parseListPage on the fixture returned ${JSON.stringify(fx)}`);
+  }
+  // The same card with its anchor attributes reordered and single-quoted.
+  const reordered = fixture.replace(
+    /<a href="(\/jobs\/900001[^"]*)" id="mix_title_900001" title="([^"]*)" class="([^"]*)">/,
+    (_, href, title, cls) => `<a class='${cls}' title="${title}" id='mix_title_900001' href="${href}">`);
+  const rx = reordered !== fixture ? parseListPage(reordered, ORIGIN) : null;
+  if (rx && rx.cards.length === 2 && rx.cards.find((c) => c.id === '900001')?.title === 'Example Pipeline Engineer (Remote)') {
+    pass('a title anchor is read whatever its attribute order and quote style');
+  } else {
+    fail(`reordered anchor: ${JSON.stringify(rx && rx.cards.map((c) => c.id))} (fixture rewritten: ${reordered !== fixture})`);
+  }
+  if (parseListPage('<html>Sign in</html>', ORIGIN) === null) pass('a page with no "Found N Assignments" header is UNREADABLE (null), not empty');
+  else fail('parseListPage read a page with no count header as a result');
+  const opts = ['Remote (Remote)', 'Sunnyvale, California (Remote)', 'Culver City, California (Hybrid On-site)', 'Irvine, California (On-Site)'].map(locationOption);
+  if (JSON.stringify(opts) === JSON.stringify(['Remote', 'Sunnyvale, California - Remote', 'Culver City, California', 'Irvine, California'])) {
+    pass('locationOption turns "(Remote)" into a " - Remote" option and keeps the place otherwise');
+  } else {
+    fail(`locationOption returned ${JSON.stringify(opts)}`);
+  }
+
+  const card = (id, href = `/jobs/${id}-role-${id}`) => `<div class="kt-portlet p-4 job-card job-card-layout"><a href="${href}" id="mix_title_${id}" title="Role ${id}" class="mb-3 job-title">Role</a>`
+    + '<span class=" info-text">Culver City, California (On-Site)</span><span class="info-text">Posted: Nov 01, 2026</span></div>';
+  const listPage = (ids, total, hrefs = {}) => `<div class="w-50 count-label">Found <span class="common-hyperlink">${total}</span> Assignments</div>${ids.map((id) => card(id, hrefs[id])).join('')}`;
+  const serve = (pages) => ({
+    fetchText: async (url) => {
+      const p = Number(new URL(url).searchParams.get('page') || '1');
+      if (!(p in pages)) throw Object.assign(new Error('HTTP 500'), { status: 500 });
+      return pages[p];
+    },
+  });
+  const ids = (base, n) => Array.from({ length: n }, (_, i) => String(base + i));
+  const walk = (pages, opts = {}) => walkQuery(serve(pages), ORIGIN, '', { pauseMs: 0, ...opts });
+
+  const full = await walk({ 1: listPage(ids(100, 10), 18), 2: listPage(ids(200, 8), 18) });
+  if (full.cards.length === 18 && !full.truncated) pass('walkQuery walks every page to a short page');
+  else fail(`walkQuery: ${full.cards.length} cards, truncated=${full.truncated}`);
+  const under = await walk({ 1: listPage(ids(100, 10), 10), 2: listPage(ids(200, 5), 10) });
+  if (under.cards.length === 15 && !under.truncated) pass('a full page at the reported count does not end the walk; only a short page does');
+  else fail(`under-reported count: ${under.cards.length} cards, truncated=${under.truncated}`);
+  const gap = await walk({ 1: listPage(ids(100, 10), 21), 2: listPage(ids(200, 8), 21) });
+  if (gap.cards.length === 18 && /COUNT GAP: counts 21, lists 18/.test(gap.truncated || '')) {
+    pass('a count above what the list shows is still truncated, worded COUNT GAP when every card parsed');
+  } else {
+    fail(`count gap: truncated=${gap.truncated}`);
+  }
+  // Ten anchors carried, one with an href the parser cannot read: never a clean gap.
+  const lossy = await walk({ 1: listPage(ids(100, 10), 12, { 105: '/job/105' }), 2: listPage(ids(200, 2), 12) });
+  if (lossy.cards.length === 11 && /PARSE LOSS \(page 1 parsed 9 of 10 cards\)/.test(lossy.truncated || '')) {
+    pass('a page carrying more cards than the parser read is PARSE LOSS, never a count gap');
+  } else {
+    fail(`parse loss: ${lossy.cards.length} cards, truncated=${lossy.truncated}`);
+  }
+  const cut = await walk({ 1: listPage(ids(100, 10), 15), 2: listPage([], 15) });
+  if (/^served 10 of 15/.test(cut.truncated || '')) pass('an empty page after a FULL page is reported as served-short, not as a count gap');
+  else fail(`empty after full page: truncated=${cut.truncated}`);
+  const latched = await walk({ 1: listPage(ids(100, 10), 25), 2: listPage(ids(200, 5), 0) });
+  if (/counts 25, lists 15/.test(latched.truncated || '')) pass('the count is latched from the first page, so a later page\'s 0 cannot pass a short walk');
+  else fail(`latched count: truncated=${latched.truncated}`);
+  const repeated = await walk({ 1: listPage(ids(100, 10), 40), 2: listPage(ids(100, 10), 40) });
+  if (/page 2 repeated earlier rows: 10 of 40/.test(repeated.truncated || '')) pass('a page that repeats the last one stops the walk as repeated');
+  else fail(`repeated page: truncated=${repeated.truncated}`);
+  const dup = await walk({ 1: listPage(ids(100, 10), 13), 2: listPage([...ids(100, 3), ...ids(200, 3)], 13) });
+  if (dup.cards.length === 13 && !dup.truncated) pass('cards repeated within a walk are counted once');
+  else fail(`per-walk dedup: ${dup.cards.length} cards, truncated=${dup.truncated}`);
+  const capped = await walk({ 1: listPage(ids(100, 10), 30), 2: listPage(ids(200, 10), 30) }, { maxPages: 1 });
+  if (/^TRUNCATED at 1 pages: 10 of 30/.test(capped.truncated || '')) pass('a walk that hits its page bound says TRUNCATED');
+  else fail(`page bound: truncated=${capped.truncated}`);
+
+  let threw = false;
+  try { await wh.fetch({ name: 'W', careers_url: `${ORIGIN}/jobs`, willhire_pause_ms: 0 }, serve({ 1: '<html>maintenance</html>' })); } catch { threw = true; }
+  if (threw) pass('willhire.fetch throws when no query could be read, instead of reporting no jobs');
+  else fail('willhire.fetch read an unreadable board as empty');
+  const jobs = await wh.fetch({ name: LABEL, careers_url: `${ORIGIN}/jobs`, willhire_pause_ms: 0 }, serve({ 1: listPage(ids(100, 5), 5) }));
+  if (jobs.length === 5 && jobs[0].company === LABEL && jobs[0].locations[0] === 'Culver City, California') {
+    pass('willhire.fetch labels every row with the entry name and passes the place to the gate');
+  } else {
+    fail(`willhire.fetch returned ${JSON.stringify(jobs[0])}`);
+  }
+  // A Magnit posting must key under its parent employer's name.
+  const { reqIdKey } = await import(pathToFileURL(join(ROOT, 'scan.mjs')).href);
+  const posting = `${ORIGIN}/jobs/900001-example-engineer-remote`;
+  const kLabel = reqIdKey(LABEL, posting);
+  if (kLabel && kLabel === reqIdKey('Apple', posting)) pass('the contingent label keys requisitions under the tracker\'s "Apple"');
+  else fail(`label key ${kLabel} differs from ${reqIdKey('Apple', posting)}`);
+} catch (e) {
+  fail(`willhire provider tests crashed: ${e.message}`);
 }
 
 // ── PROVIDERS — Amazon (amazon.jobs search.json) ────────────────────
@@ -4087,11 +4413,11 @@ try {
       rows: [`| 20 | 2026-07-08 | Acme | ${existingRole} | 2.0/5 | Discarded | ❌ | [20](../reports/020-acme-senior.md) | existing distinct req |`],
       reports: {
         '020-acme-senior.md': existingUrlLine,
-        '021-acme-mle.md': '**URL:** https://acme.wd5.myworkdayjobs.com/AcmeExternal/job/US-CA-Remote/Example-Role-21_JR1000202',
+        '021-acme-mle.md': '**URL:** https://acme.wd5.myworkdayjobs.com/AcmeExternal/job/US-CA-Remote/Example-Role-21_JR1586590',
       },
-      tsvs: { '021-acme.tsv': '21\t2026-10-08\tAcme\tMachine Learning Engineer (JR1000202)\tSKIP\t4.0/5\t❌\t[21](reports/021-acme-mle.md)\tdistinct req' },
+      tsvs: { '021-acme.tsv': '21\t2026-10-08\tAcme\tMachine Learning Engineer (JR1586590)\tSKIP\t4.0/5\t❌\t[21](reports/021-acme-mle.md)\tdistinct req' },
     }) || '';
-    if (m.includes('existing distinct req') && m.includes('Machine Learning Engineer (JR1000202)')) {
+    if (m.includes('existing distinct req') && m.includes('Machine Learning Engineer (JR1586590)')) {
       pass(`merge-tracker keeps a distinct req separate when the existing row's id is ${label}`);
     } else fail(`merge-tracker merged a distinct req over a row whose id is ${label}`);
   }
@@ -5760,6 +6086,17 @@ try {
     }
   }
 
+  // The reversed-column TSV check must know every canonical status, or a row of a new
+  // status (Closed, 2026-11-12) has its status and score swapped on merge (review, PR 6).
+  {
+    const src = readFileSync(join(ROOT, 'merge-tracker.mjs'), 'utf-8');
+    const rx = new RegExp(src.match(/const TSV_STATUS = \/(.*)\/i;/)[1], 'i');
+    const canon = (src.match(/const CANONICAL_STATES = \[([^\]]*)\]/)[1].match(/'([^']+)'/g) || []).map((s) => s.slice(1, -1));
+    const missing = canon.filter((s) => !rx.test(s));
+    if (canon.length && !missing.length) pass('merge-tracker TSV_STATUS recognises every canonical status');
+    else fail(`merge-tracker TSV_STATUS misses: ${missing.join(', ') || '(no canonical list found)'}`);
+  }
+
   // One 429 mid-walk used to fail NVIDIA's whole board (2026-10-20): a single retry was
   // not enough for a ~240-request walk. Throttling is retried with escalating waits; a
   // real miss is not retried at all, and an unending throttle still surfaces.
@@ -5799,6 +6136,55 @@ try {
     await fetchJsonBackoff(capped, 'u', {}, [3, 3, 3, 3], budget).catch(() => {});
     if (capped.calls === 2 && budget.ms === 2) pass('workday stops retrying once the board budget is spent');
     else fail(`workday overspent its retry budget (calls=${capped.calls}, left=${budget.ms})`);
+  }
+
+  // The Workday cool-down binds the scan as well as the Python sweep (2026-12-02). A bot
+  // challenge is never retried, a refused host is recorded, and a cooling host is NOT READ
+  // (it throws) instead of being asked again or read as an empty board.
+  {
+    const { fetchJsonBackoff } = await import(pathToFileURL(join(ROOT, 'providers/workday.mjs')).href);
+    const workdayProvider = (await import(pathToFileURL(join(ROOT, 'providers/workday.mjs')).href)).default;
+    const gate = await import(pathToFileURL(join(ROOT, 'providers/_workday_gate.mjs')).href);
+    const dir = mkdtempSync(join(tmpdir(), 'wdgate-'));
+    const statePath = join(dir, 'state.json');
+
+    let calls = 0;
+    const challenged = { async fetchJson() { calls++; const e = new Error('HTTP 429'); e.status = 429; e.challenge = true; throw e; } };
+    await fetchJsonBackoff(challenged, 'u', {}, [1, 1, 1]).catch(() => {});
+    if (calls === 1) pass('workday never retries a bot challenge');
+    else fail(`workday retried a bot challenge (calls=${calls})`);
+
+    const entry = { name: 'Gate Co', careers_url: 'https://gateco.wd5.myworkdayjobs.com/Site' };
+    calls = 0;
+    const refusing = { workdayStatePath: statePath, async fetchJson() { calls++; const e = new Error('HTTP 429'); e.status = 429; e.challenge = true; throw e; } };
+    await workdayProvider.fetch(entry, refusing).catch(() => {});
+    const until = gate.coolingUntil('gateco.wd5.myworkdayjobs.com', { path: statePath });
+    if (calls === 1 && until > Date.now() / 1000) pass('a refused Workday host is recorded as cooling');
+    else fail(`a refused host was not recorded (calls=${calls}, until=${until})`);
+
+    calls = 0;
+    const msg = await workdayProvider.fetch(entry, refusing).then(() => '', (e) => e.message);
+    if (calls === 0 && /NOT READ/.test(msg)) pass('a cooling Workday host is not asked and reads as NOT READ');
+    else fail(`a cooling host was asked again or read as a board (calls=${calls}, "${msg}")`);
+
+    const other = join(dir, 'other.json');
+    writeFileSync(other, JSON.stringify({ 'keep.wd1.myworkdayjobs.com': { until: 9e12, strikes: 2, sites: { s: '2026-12-01' } } }));
+    gate.recordRefusal('new.wd5.myworkdayjobs.com', { path: other });
+    const merged = gate.readState(other);
+    if (merged['keep.wd1.myworkdayjobs.com']?.sites?.s && merged['new.wd5.myworkdayjobs.com']?.strikes === 1) pass('recording a refusal keeps every other host in the file');
+    else fail('recording a refusal dropped another host from the state file');
+
+    writeFileSync(other, '{ not json');
+    let threw = false;
+    try { gate.coolingUntil('x', { path: other }); } catch { threw = true; }
+    if (threw) pass('an unreadable cool-down file throws instead of opening every host');
+    else fail('an unreadable cool-down file was read as "nothing is cooling"');
+
+    const py = readFileSync(join(ROOT, 'scripts/_workday_gate.py'), 'utf-8').match(/^COOL_S = \(([^)]*)\)/m)?.[1] || '';
+    const pySteps = py.split(',').map((x) => x.trim()).filter(Boolean).map((x) => Function(`return ${x}`)());
+    if (JSON.stringify(pySteps) === JSON.stringify(gate.COOL_S)) pass('the Node and Python cool-down steps are equal');
+    else fail(`cool-down steps differ: python ${JSON.stringify(pySteps)}, node ${JSON.stringify(gate.COOL_S)}`);
+    rmSync(dir, { recursive: true, force: true });
   }
 
   // A 200 with no jobPostings array (a WAF page, an error object) is UNREAD, not an
@@ -6643,17 +7029,23 @@ try {
     }
 
     // parseScores keeps its MOST complete parse, one of them a loose prose scan, so
-    // "comp floor of $175K" in the body reads as comp=175 and the audit would fail
-    // the run. The writer asks the reader first, and refuses before claiming a number.
+    // "comp floor of $175K" in the body used to read as comp=175 and eval-write refused
+    // the packet to keep that number off the record. The parser now drops a value
+    // outside the 0-5 scale, so the same body is written as an honest unscored SKIP
+    // and nothing reads a comp out of it. Either outcome keeps the number off the record;
+    // what must never happen is a written report that parses a comp score.
     const prose = runG([packet('prose.json', { ...FAIL, slug: 'gate-prose',
       body: 'The comp floor of $175K would have cleared.',
       url: 'https://example.invalid/acme/job/6' }), '--date=2026-10-15']);
-    if (/audit-scores would read comp=175/.test(prose.out) && !reportOf('gate-prose')
-        && !sentinels().length) {
-      pass('eval-write: a body audit-scores would misread as a score is refused before a number is claimed');
+    const proseMd = reportOf('gate-prose');
+    const { parseScores: psProse } = await import(pathToFileURL(join(ROOT, 'score-parser.mjs')).href);
+    const proseComp = proseMd ? psProse(proseMd)?.comp ?? null : null;
+    const refused = /audit-scores would read comp=175/.test(prose.out) && !proseMd;
+    if ((refused || (proseMd && proseComp === null)) && !sentinels().length) {
+      pass('eval-write: a body with a dollar figure never yields a parsed comp score');
     } else {
-      fail(`a misreadable gate-closed body was not refused cleanly: ${prose.out.trim().slice(0, 250)} ` +
-           `(sentinels: ${sentinels().join(', ')})`);
+      fail(`a gate-closed body yielded a comp score or left a sentinel: comp=${proseComp} ` +
+           `${prose.out.trim().slice(0, 200)} (sentinels: ${sentinels().join(', ')})`);
     }
   } finally {
     rmSync(gTmp, { recursive: true, force: true });
@@ -6785,6 +7177,39 @@ try {
   } else {
     fail(`score-parser kept a parse without the global: ${JSON.stringify(c)}`);
   }
+  // A typographic minus is a minus (2026-11-17). One report's table read "−1.0 (liveness)"
+  // as no number, so its penalty silently became 0 whenever the table won.
+  const minus = ps('| match_w_cv | 4.5 |\n| north_star | 4.5 |\n| comp | 4.0 |\n| cultural_signals | 4.5 |\n' +
+    '| red_flags_adj | \u22121.0 (liveness) |\n');
+  if (minus && minus.red_flags_adj === -1) {
+    pass('score-parser reads a U+2212 minus as a negative number');
+  } else {
+    fail(`score-parser dropped a U+2212 minus: ${JSON.stringify(minus)}`);
+  }
+  // A number outside the 0-5 scale is not a score (2026-11-17): the prose shape read
+  // "comp (clears $250K" as comp 250, the candidate looked complete, and the report was
+  // silently skipped as base > 5. Asserted on the prose shape, where it happened.
+  const dollars = ps('match_w_cv 3.6, north_star 4.0, cultural 3.5, and comp (clears $250K).');
+  if (dollars && dollars.comp === null) {
+    pass('score-parser rejects an out-of-scale value instead of calling it a score');
+  } else {
+    fail(`score-parser kept an out-of-scale value: ${JSON.stringify(dollars)}`);
+  }
+  // Codex review, 2026-11-17: an en dash before a digit is a minus (it read as +0.4), a
+  // range elsewhere in the report stays readable, and an alias must be a whole key.
+  const prose4 = 'match 4 · north star 4 · comp 4 · cultural 4 · red flags –0.4';
+  const en = ps(prose4);
+  if (en && en.red_flags_adj === -0.4) pass('score-parser reads an en dash before a number as a minus');
+  else fail(`score-parser misread an en-dash penalty: ${JSON.stringify(en)}`);
+  const rng = ps('| match_w_cv | 4.0 |\n| north_star | 4.0 |\n| comp | 4.0 |\n| cultural_signals | 4.0 |\n| red_flags_adj | -0.2 |\nscored roughly 2.5–3.0 elsewhere');
+  if (rng && rng.red_flags_adj === -0.2) pass('score-parser leaves a numeric range alone');
+  else fail(`score-parser bent a range: ${JSON.stringify(rng)}`);
+  const basis = ps('| match_w_cv | 4.0 |\n| north_star | 4.0 |\n| comp_basis | 3 |\n| comp | 5 |\n| cultural_signals | 4.0 |\n');
+  if (basis && basis.comp === 5) pass('score-parser does not read comp_basis as comp');
+  else fail(`score-parser read a longer key as an alias: ${JSON.stringify(basis)}`);
+  const inl = ps('scores: {match_w_cv: 4, north_star: 4, comp_score: 3, cultural_signals: 4, score: 4.5}');
+  if (inl && inl.global === 4.5 && inl.comp === 3) pass('score-parser does not read the tail of comp_score as score');
+  else fail(`score-parser matched an alias inside a longer key: ${JSON.stringify(inl)}`);
 } catch (e) {
   fail(`score-parser CRLF test crashed: ${e.message}`);
 }
@@ -8250,6 +8675,15 @@ console.log('\nLocation gates agree (Node scanner vs Python evaluation)');
     'Los Angeles, CA (Remote, Bay Area OK)', 'San Diego - Los Angeles, CA',
     // A slash split an Americas label off its remote word, and the bare half passed.
     'AMER / Remote', 'Remote / NA',
+    // A bare "Remote" takes its scope from the places beside it (2026-11-11): beside only
+    // places the candidate cannot reach (a Utah office, Europe and DC) it is a
+    // question; beside a reachable place or a country-wide marker it stays remote-US.
+    'Utah | Remote', 'Lehi, UT | Remote', 'Utah, United States | Remote', 'Atlanta, GA | Hybrid | Remote',
+    'Atlanta, GA - Remote / Hybrid', 'Remote | Europe | Washington, DC', 'Remote, US',
+    'United States (Remote)', 'Menlo Park, CA | Remote, US', 'Remote - USA', 'Los Angeles, CA | Remote',
+    'San Francisco, CA | Remote', 'Utah | United States | Remote', 'Remote | Utah | Irvine, CA', 'Remote',
+    // From Codex's review of it: an exclusion's fail is kept, a trip or preference is no place.
+    'Remote | excluding CA | Utah', 'Remote | travel to Utah', 'Remote | Utah preferred',
   ];
   // Agreement alone would pass two gates that are wrong together, so the cases each
   // review round found are also pinned to the right answer.
@@ -8341,7 +8775,18 @@ console.log('\nLocation gates agree (Node scanner vs Python evaluation)');
     'Santa Monica, CA (reporting to San Francisco)': 'pass',
     'Los Angeles, CA (Remote, Bay Area OK)': 'pass', 'San Diego - Los Angeles, CA': 'fail',
     'AMER / Remote': 'unknown', 'Remote / NA': 'unknown',
+    'Utah | Remote': 'unknown', 'Lehi, UT | Remote': 'unknown', 'Utah, United States | Remote': 'unknown',
+    'Atlanta, GA | Hybrid | Remote': 'unknown', 'Atlanta, GA - Remote / Hybrid': 'unknown',
+    'Remote | Europe | Washington, DC': 'unknown', 'Remote, US': 'pass', 'United States (Remote)': 'pass',
+    'Menlo Park, CA | Remote, US': 'pass', 'Remote - USA': 'pass', 'Los Angeles, CA | Remote': 'pass',
+    'San Francisco, CA | Remote': 'pass', 'Utah | United States | Remote': 'pass',
+    'Remote | Utah | Irvine, CA': 'pass', 'Remote': 'pass',
+    'Remote | excluding CA | Utah': 'fail', 'Remote | travel to Utah': 'pass', 'Remote | Utah preferred': 'pass',
   });
+  // The same rule is relative to the policy: California is a place a Texan cannot reach,
+  // and with no home state every state-placed bare Remote is a question.
+  Object.assign(expected.tx, { 'San Francisco, CA | Remote': 'unknown', 'Utah | Remote': 'unknown',
+    'Remote | Utah | Irvine, CA': 'unknown', 'Remote, US': 'pass' });
   // A California home also passes the California form from a weak mention, so Texas is the
   // home that proves the region fold: there the California form is a scope it cannot use.
   Object.assign(expected.tx, { 'AMER - United States - California - Remote': 'fail',
@@ -8349,7 +8794,8 @@ console.log('\nLocation gates agree (Node scanner vs Python evaluation)');
   Object.assign(expected.va, { 'US, VA, Arlington': 'pass', 'Arlington or Richmond, VA': 'pass',
     'District of Columbia - Washington': 'pass', 'Remote (US), except DC': 'pass' });
   expected.none = { 'Remote (US) - Must reside in CT': 'unknown', 'Remote - US (not in California office)': 'pass',
-    'Remote - Anywhere in North America': 'pass' };
+    'Remote - Anywhere in North America': 'pass',
+    'Lehi, UT | Remote': 'unknown', 'Remote': 'pass', 'Utah | United States | Remote': 'pass' };
   expected.nj = { 'Los Angeles or New York': 'pass', 'Hybrid - New York': 'pass', 'Austin or New York': 'pass',
     'Remote - New York': 'pass', 'Remote: US (CA, NY, TX, WA only)': 'pass' };
   expected.oh = { 'Dublin, Ireland': 'fail', 'Dublin': 'pass', 'Dublin, OH': 'pass' };

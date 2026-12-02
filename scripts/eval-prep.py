@@ -825,6 +825,8 @@ def prep(url, r=None):
         "url": url, "ats": r.get("ats"), "live": r.get("live"),
         "resolver_note": r.get("note"),
         **({"captured_on": r["captured_on"]} if r.get("captured_on") else {}),
+        # The ATS's own posting date (req-resolve posted_iso), for the board's age column.
+        **({"posted": r["posted"]} if r.get("posted") else {}),
         "title": title, "location": r.get("location"),
         # The remote flag the verdict was read with. --relocate re-gates from the packet
         # and reads p.get("remote_txt"), which no packet carried, so a bare "United States"
@@ -1245,6 +1247,8 @@ def reresolve():
         # The stored body stands in as the basis context when the refetch carried none.
         if r.get("comp_summary"):
             p["comp_summary"] = r["comp_summary"]
+        if r.get("posted"):
+            p["posted"] = r["posted"]
         # A stored figure that sits in the freshly read body and that today's reader rejects
         # there (a stipend, a bonus, another place's band) is retracted: keeping it kept
         # exactly what the resolver now refuses (Codex round 3). Silence is still not a
@@ -1488,6 +1492,11 @@ LOCATION_CASES = [
      "what surfaced it"),
     ("California, USA - Remote", True, "pass",
      "the same shape scoped to a state the candidate DOES live in must still pass"),
+    ("USA, VA, Remote | Work at Home - California", False, "pass",
+     "some Workday tenants spell remote 'Work at Home - <State>'; it read as an "
+     "unnamed California place until the grammar learnt 'work at home'"),
+    ("Work at Home - Virginia", False, "fail",
+     "the same spelling scoped to another state is not reachable"),
     ("West Virginia, USA - Remote", True, "fail",
      "the state list is matched longest-first, so this must not resolve as Virginia"),
     ("Pennsylvania, USA - Remote | California, USA - Remote", True, "pass",
@@ -1646,6 +1655,43 @@ LOCATION_CASES = [
      "Failing it silently discarded the row; unknown asks for the one lookup that settles it"),
     ("Toronto | Vancouver", False, "fail",
      "foreign cities with NO remote entry stay a hard fail"),
+    # A bare "Remote" takes its scope from the places beside it (2026-11-11). Every one of
+    # these passed as remote-US because the bare piece was judged alone.
+    ("Utah | Remote", True, "unknown",
+     "an employer's Utah office beside a bare Remote. The remote option may be remote from "
+     "Utah, and the isRemote flag says remote, not where, so it must not lift this",
+     "cannot reach"),
+    ("Lehi, UT | Remote", False, "unknown", "the same shape with the city named", "cannot reach"),
+    ("Utah, United States | Remote", False, "unknown",
+     "a country marker inside a place's address is part of the place, not a US-wide offer",
+     "cannot reach"),
+    ("Atlanta, GA | Hybrid | Remote", False, "unknown",
+     "a bare work-arrangement option names no place and does not stand in for the US",
+     "cannot reach"),
+    ("Atlanta, GA - Remote / Hybrid", False, "unknown",
+     "one option, Georgia as a weak mention beside the remote word: already a question"),
+    ("Remote | Europe | Washington, DC", False, "unknown",
+     "nothing here is US-wide remote. The old rule deferred only when EVERY neighbour "
+     "was foreign, so one DC office beside Europe let the bare Remote pass", "cannot reach"),
+    ("Remote, US", False, "pass", "a country-wide marker on the remote option itself"),
+    ("United States (Remote)", False, "pass", "the same, country first"),
+    ("Remote - USA", False, "pass", "the same, dash-written"),
+    ("Menlo Park, CA | Remote, US", False, "pass",
+     "an out-of-commute office beside a remote option that names the US is still remote-US"),
+    ("Los Angeles, CA | Remote", False, "pass", "a commute place beside a bare Remote"),
+    ("San Francisco, CA | Remote", False, "pass",
+     "a home-state place beside a bare Remote: scoped to California at worst, which the candidate reaches"),
+    ("Utah | United States | Remote", False, "pass",
+     "a bare country option beside it is a US-wide marker, so the Remote is not Utah's"),
+    ("Remote | Utah | Irvine, CA", False, "pass",
+     "one reachable place among the neighbours keeps the bare Remote remote-US"),
+    ("Remote", True, "pass", "a bare Remote alone, with the ATS flag, is untouched"),
+    ("Remote | excluding CA | Utah", False, "fail",
+     "a bare Remote the dangling exclusion already failed keeps its answer; the rule questions "
+     "only a pass (Codex, 2026-11-11)", "except"),
+    ("Remote | travel to Utah", False, "pass",
+     "a state named as a trip is not where the job is, so it does not scope the Remote"),
+    ("Remote | Utah preferred", False, "pass", "nor is a state named as a preference"),
     ("Remote-Friendly (Travel-Required) | San Francisco, CA | New York City, NY",
      False, "unknown",
      "an employer's exact string on a live Greenhouse req. It PASSED as remote-US because "

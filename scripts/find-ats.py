@@ -31,7 +31,7 @@ Two traps this is built around, both observed on 2026-08-24:
   python scripts/find-ats.py --url https://target.wd5.myworkdayjobs.com/en-US/targetcareers/job/X_R123
   python scripts/find-ats.py --url https://jobs.smartrecruiters.com/MattelInc/744000012345
 """
-import argparse, json, os, re, subprocess, sys, time, urllib.parse
+import argparse, json, os, re, subprocess, sys, time, unicodedata, urllib.parse
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -112,9 +112,122 @@ STOP = {"inc", "llc", "ltd", "corp", "the", "studios", "studio", "games", "techn
         "technology", "labs", "group", "company", "co", "ai", "entertainment"}
 
 
+def _base(name):
+    """The company part of a label, lowercased and folded to ASCII.
+
+    The text before the first dash, bracket or pipe. portals.yml labels carry descriptive
+    suffixes after a dash, and VC portfolio boards write the tagline after a pipe
+    ("Globex | Enabling Everyone to Build Things"), which made the
+    tagline's words part of the company name. Accents are folded because [a-z0-9]+ cut
+    "nuitée" into "nuit" and "e". Every reader of a name (slugs, owns, generic_slug, the
+    stated-name check and the seed key) goes through this one function.
+    """
+    # Split BEFORE folding: the ASCII fold drops the long dashes themselves, so the other
+    # order read the Whatnot label, whose suffix follows one, as a single long name.
+    head = re.split(r"[(\u2014\u2013|-]", name or "")[0]
+    return unicodedata.normalize("NFKD", head).encode("ascii", "ignore").decode().strip().lower()
+
+
+def core_words(name):
+    return [w for w in re.findall(r"[a-z0-9]+", _base(name)) if w not in STOP]
+
+
+def company_key(name):
+    """One spelling per employer, for joining a seed file to a name list."""
+    return "".join(core_words(name) or re.findall(r"[a-z0-9]+", _base(name)))
+
+
+# Words a board's own stated name may add to the employer's without naming someone else:
+# "Meta" is "Meta Platforms", "Acme" is "Acme Holdings". Kept short on purpose, because the
+# extra word is the whole signal: "Acme Animal Hospital" is not Acme and "Umbrella
+# Garage Doors" is not Umbrella (both reached as BOARD-or-CHECK on a bare slug).
+CORPORATE = {"platforms", "holdings", "international", "global", "systems", "software",
+             "solutions", "worldwide", "enterprises", "incorporated", "limited", "plc", "gmbh",
+             "sa", "ag", "hq", "usa", "us", "and"}
+
+
+def name_agrees(name, stated):
+    """Does the board's OWN stated company name agree with the employer we searched for?
+
+    True, False, or None when the board states no name (Lever, the Ashby posting API).
+    Compared on significant words joined, so "BigCommerce" agrees with "Bigcommerce" and
+    "GONG!" with "Gong", and a stated name may carry only CORPORATE words beyond the
+    employer's. Agreement never PROVES ownership (Ashby `relay` states "Relay Technologies",
+    a London company, and agrees with any employer called Relay); disagreement disproves it.
+    """
+    if not isinstance(stated, str) or not stated.strip():
+        return None
+    want = company_key(name)
+    have = [w for w in core_words(stated) if w not in CORPORATE]
+    if not want or not have:
+        return None
+    if "".join(have) == want or "".join(core_words(stated)) == want:
+        return True
+    # A board may state the SHORT name of a longer label ("Anduril" for "Anduril
+    # Industries"): its words beginning the employer's words is agreement. The reverse, a
+    # stated name LONGER than the employer's, is the Acme Animal Hospital shape.
+    mine = core_words(name)
+    return len(have) < len(mine) and mine[:len(have)] == have
+
+
+def stated_name(prov, d):
+    """The company name a provider's own board payload states, or None.
+
+    Greenhouse puts `company_name` on every job, SmartRecruiters `company.name` on every
+    posting, Workable names the account, Breezy names the company on every position. Lever
+    and the Ashby posting API name nobody; Ashby's board PAGE does (ashby_org_name)."""
+    rows = []
+    if prov == "greenhouse" and isinstance(d, dict):
+        rows = [j.get("company_name") for j in d.get("jobs") or [] if isinstance(j, dict)]
+    elif prov == "smartrecruiters" and isinstance(d, dict):
+        rows = [(p.get("company") or {}).get("name") for p in d.get("content") or []
+                if isinstance(p, dict) and isinstance(p.get("company"), dict)]
+    elif prov == "workable" and isinstance(d, dict):
+        rows = [d.get("name")]
+    elif prov == "breezy" and isinstance(d, list):
+        rows = [(p.get("company") or {}).get("name") for p in d
+                if isinstance(p, dict) and isinstance(p.get("company"), dict)]
+    named = [r.strip() for r in rows if isinstance(r, str) and r.strip()]
+    return max(set(named), key=named.count) if named else None
+
+
+def ashby_org_name(slug, page=None):
+    """The organisation name an Ashby board page states, or None. One request when the
+    page is not already in hand."""
+    if page is None:
+        _pace("ashby-page")
+        st, page = get(BOARD_PAGE.format(s=urllib.parse.quote(slug)))
+        if st != 200:
+            return None
+    data = _ashby_embed.extract_appdata(page or "")
+    org = data.get("organization") if isinstance(data, dict) else None
+    nm = org.get("name") if isinstance(org, dict) else None
+    return nm if isinstance(nm, str) and nm.strip() else None
+
+
+# A board that holds nothing but test postings is no employer's live board: SmartRecruiters
+# `bigcommerce` listed "Example Test Job" and "Test Job 2" and nothing else (2026-11-11).
+TEST_TITLE = re.compile(r"\btest (job|posting|position|role|req(uisition)?)\b|^\s*test\s*\d*\s*$", re.I)
+
+
+def titles_of(prov, d, key):
+    jobs = d.get(key, []) if (key and isinstance(d, dict)) else d
+    out = []
+    for j in jobs if isinstance(jobs, list) else []:
+        if isinstance(j, dict):
+            t = j.get("title") or j.get("name") or j.get("text")
+            if isinstance(t, str):
+                out.append(t)
+    return out
+
+
+def test_only(titles):
+    return bool(titles) and all(TEST_TITLE.search(t) for t in titles)
+
+
 def slugs(name):
     """Plausible board slugs, most likely first. Real boards use more forms than one."""
-    base = re.split(r"[(—–-]", name)[0].strip().lower()
+    base = _base(name)
     words = [w for w in re.findall(r"[a-z0-9]+", base) if w]
     core = [w for w in words if w not in STOP] or words
     out = ["".join(words), "-".join(words), "".join(core), "-".join(core)]
@@ -182,8 +295,7 @@ def owns(name, slug, payload):
     # multi-word rule below count "marina", "del", "rey" and "tools" as part of the company
     # name. That made the bare slug "whatnot" look like a first-word collision and rejected
     # a board with 131 live postings, including two in-lane roles.
-    base = re.split(r"[(—–-]", name)[0].strip().lower()
-    core = [w for w in re.findall(r"[a-z0-9]+", base) if w not in STOP]
+    core = core_words(name)
     # A bare first word is the collision case and cannot be corroborated from the payload.
     # "Applied Medical" produced slug "applied", which is Applied INTUITION's board: 299
     # jobs in Sunnyvale doing Physical AI for defense. Searching that blob for "applied"
@@ -211,16 +323,16 @@ def generic_slug(name, slug):
     # The same word with a suffix slugs() adds is no more specific: Ashby `jellyfishcareers`
     # was a marketing agency, not Jellyfish the animation studio (2026-10-28), and its length
     # alone made owns() call it self-evidencing.
-    base = re.split(r"[(\u2014–-]", name)[0].strip().lower()
-    core = [w for w in re.findall(r"[a-z0-9]+", base) if w not in STOP]
+    core = core_words(name)
     if len(core) != 1:
         return False
     bare = re.sub(r"-?(careers|inc|ai|hq|jobs)$", "", slug)
     return bare == core[0] and "-" not in bare
 
 
-def ashby_embedded(slug):
+def ashby_embedded(slug, with_org=False):
     """Postings from an Ashby board page whose posting-api is switched off, or None.
+    With `with_org`, (postings or None, the page's stated organisation name or None).
 
     The posting API is opt-in per organisation. When it is off it answers 404, which is
     indistinguishable from "no such company", and that is precisely how Whatnot came to be
@@ -233,15 +345,17 @@ def ashby_embedded(slug):
     """
     st, body = get(BOARD_PAGE.format(s=urllib.parse.quote(slug)))
     if st != 200 or not body:
-        return None
+        return (None, None) if with_org else None
     try:
         rows = _ashby_embed.postings(body, slug)
     except Exception:
-        return None
+        rows = None
+    if with_org:
+        return rows or None, ashby_org_name(slug, page=body)
     return rows or None
 
 
-def probe(name):
+def probe(name, seeds=None):
     """(provider, slug, count, dirty) for the best board found, or None.
 
     `dirty` is the SET of providers that never gave a clean answer for this company. It is
@@ -255,8 +369,26 @@ def probe(name):
     naming the ones that did not. Reporting absence you did not verify is still the failure
     mode this tool exists to stop, and it has bitten three times (a timed-out 47KB fetch,
     then two rounds of Workable 429s), but the fix is to be specific, not silent.
+
+    Returns (provider, slug, count, dirty, info). `info` carries the board's own stated
+    company name, every board passed over because its stated name DISAGREED with `name` or
+    it held only test postings (`mismatch`, so the row can say what was rejected and why),
+    and `seed` when a board proven by a real posting URL answered first.
+
+    `seeds` is {company_key: [(provider, slug), ...]} from --seed-boards. A seeded board is
+    asked FIRST and, when it answers with postings, wins outright: it came from a posting URL
+    listed under this employer, which is evidence a name guess can never be. 9 of 107 CHECK
+    rows on 2026-11-11 were the name guess landing on another employer.
     """
-    best, dirty = None, set()
+    best, dirty, info = None, set(), {"stated": None, "mismatch": [], "seed": None}
+    for prov, slug in (seeds or {}).get(company_key(name), []):
+        got = seed_board(prov, slug)
+        info["seed"] = dict(provider=prov, slug=slug, **{k: got[k] for k in ("status", "live")})
+        if got["live"]:
+            info["stated"] = got.get("stated")
+            return got["provider"], slug, got["live"], dirty, info
+        if got["status"] in RETRYABLE or got["status"] == 0:
+            dirty.add(prov)
     for slug in slugs(name):
         for prov, tmpl, key in PROVIDERS:
             if prov in _BLOCKED:
@@ -269,9 +401,15 @@ def probe(name):
                 dirty.add(prov)
             if prov == "ashby" and st == 404:
                 # Opt-in API, live board. Check the page before believing the 404.
-                rows = ashby_embedded(slug)
+                rows, org = ashby_embedded(slug, with_org=True)
                 if rows and owns(name, slug, rows):
-                    return prov + "-embedded", slug, len(rows), dirty
+                    if name_agrees(name, org) is False:
+                        info["mismatch"].append(dict(provider="ashby-embedded", slug=slug,
+                                                     live=len(rows), stated=org,
+                                                     why="the board states another company"))
+                    else:
+                        info["stated"] = org
+                        return prov + "-embedded", slug, len(rows), dirty, info
             if st != 200 or not body.strip():
                 if prov in ALWAYS_JSON_200:
                     dirty.add(prov)
@@ -297,7 +435,17 @@ def probe(name):
             if not owns(name, slug, d):
                 continue
             if n > 0:
-                return prov, slug, n, dirty
+                # The board names its owner, so read it before believing a name guess.
+                stated = ashby_org_name(slug) if prov == "ashby" else stated_name(prov, d)
+                why = ("the board states another company" if name_agrees(name, stated) is False
+                       else "every posting on it is a test posting"
+                       if test_only(titles_of(prov, d, key)) else None)
+                if why:
+                    info["mismatch"].append(dict(provider=prov, slug=slug, live=n,
+                                                 stated=stated, why=why))
+                    continue
+                info["stated"] = stated
+                return prov, slug, n, dirty, info
             # An existing but empty board is a real finding ONLY from a provider that
             # answers 404 for an unknown account. Ashby, Greenhouse and Lever do. Breezy
             # serves an empty JSON list with HTTP 200 for ANY subdomain, so probing it
@@ -307,7 +455,64 @@ def probe(name):
             # which is worse than reporting nothing.
             if prov in EMPTY_IS_EVIDENCE and best is None:
                 best = (prov, slug, 0)
-    return (best + (dirty,)) if best else (None, None, None, dirty)
+    return (best + (dirty, info)) if best else (None, None, None, dirty, info)
+
+
+SEED_KIND = {"gh": "greenhouse", "ab": "ashby", "lv": "lever", "greenhouse": "greenhouse",
+             "ashby": "ashby", "lever": "lever", "workable": "workable", "breezy": "breezy",
+             "smartrecruiters": "smartrecruiters", "sr": "smartrecruiters"}
+
+
+def read_seeds(path):
+    """{company_key: [(provider, slug), ...]} and the companies in file order, from a
+    kind<TAB>slug<TAB>company file (vc-boards.py, hn-hiring.py and remote-boards.py
+    --boards-out all write it; body-sweep.py --extra reads it). A line whose kind is not a
+    provider this file probes is skipped and counted, never guessed at."""
+    seeds, order, skipped = {}, [], 0
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 3 or not parts[0].strip() or line.lstrip().startswith("#"):
+                skipped += bool(line.strip())
+                continue
+            kind, slug, co = parts[0].strip().lower(), parts[1].strip(), parts[2].strip()
+            prov = SEED_KIND.get(kind)
+            if not prov or not slug or not co:
+                skipped += 1
+                continue
+            k = company_key(co)
+            if k not in seeds:
+                seeds[k] = []
+                order.append(co)
+            if (prov, slug) not in seeds[k]:
+                seeds[k].append((prov, slug))
+    return seeds, order, skipped
+
+
+def seed_board(prov, slug):
+    """{provider, status, live, stated} for one seeded board. `live` is the posting count
+    when the provider answered with a board, else 0. No ownership test: the seed came from
+    a posting URL, which is the evidence owns() exists to approximate."""
+    tmpl, key = next((t, k) for p, t, k in PROVIDERS if p == prov)
+    _pace(prov)
+    st, body = get(tmpl.format(s=urllib.parse.quote(slug)))
+    _note_result(prov, st)
+    if prov == "ashby" and st == 404:
+        rows, org = ashby_embedded(slug, with_org=True)
+        return dict(provider="ashby-embedded" if rows else prov, status=st,
+                    live=len(rows or []), stated=org)
+    try:
+        d = json.loads(body) if st == 200 and body.strip() else None
+    except Exception:
+        d = None
+    jobs = d.get(key) if (key and isinstance(d, dict)) else d
+    n = len(jobs) if isinstance(jobs, list) else 0
+    ck = COUNT_KEY.get(prov)
+    stated_n = d.get(ck) if (ck and isinstance(d, dict)) else None
+    if n and isinstance(stated_n, int) and not isinstance(stated_n, bool) and stated_n > n:
+        n = stated_n
+    stated = (ashby_org_name(slug) if prov == "ashby" and n else stated_name(prov, d))
+    return dict(provider=prov, status=st, live=n, stated=stated)
 
 
 def handoff_companies():
@@ -680,6 +885,92 @@ def print_url_entries(rows):
             print(f"  {r['careers_url']}  ({r['verdict']}: {r.get('note', '')})")
 
 
+def classify(name, prov, slug, live, dirty, info, blocked):
+    """One company's verdict as a record that the text AND the JSON output both print.
+
+    The text mode used to decide none / none* / ????? inline and the JSON emitter received
+    only the bucket lists, so "none" (every provider answered) and "none*" (a provider was
+    blocked for the run) reached JSON as one list and the COVERAGE GAP never reached it at
+    all. On 2026-11-11 that JSON reported 72 employers as having no board while Workable was
+    blocked for the whole run: all 72 were unsettled. The rule is the text mode's, now in one
+    place: a blocked or rate-limited provider never settles absence.
+
+      board      a board with postings                                  settled
+      check      found on one bare word: open it and confirm            not settled
+      empty      a board that exists, from a provider whose 404 means absent   settled
+      mismatch   only boards that name another company, or hold test jobs   not settled
+      unchecked  a provider never answered for THIS company              not settled
+      none*      nothing found, but a provider was blocked for the run   not settled
+      none       nothing found, and every provider answered              settled
+    """
+    info = info or {}
+    blind = sorted(dirty - blocked)
+    gap = sorted(dirty & blocked)
+    stated = info.get("stated")
+    # Only a seed that answered with postings proves its board; a seed that failed leaves
+    # the probe's guess unproven, even when the guess reuses the seed's slug on another
+    # provider (review, PR 6).
+    seeded = bool(info.get("seed") and info["seed"].get("live") and prov and live
+                  and info["seed"]["slug"] == slug)
+    rec = dict(company=name, provider=prov, slug=slug, live=live, stated=stated,
+               seeded=seeded, blocked=gap, unanswered=blind,
+               mismatch=info.get("mismatch") or [], seed=info.get("seed"))
+    said = f"  (board says {stated!r})" if stated else ""
+    if prov and live and generic_slug(name, slug) and not seeded:
+        return dict(rec, status="check", settled=False, line=(
+            f"  CHECK  {name[:34]:36s} {prov:11s} {slug:24s} {live:4d} live  "
+            f"(one bare word: open the board and confirm the employer){said}"))
+    if prov and live:
+        how = "  (seeded from a posting URL)" if seeded else ""
+        return dict(rec, status="board", settled=True, line=(
+            f"  BOARD  {name[:34]:36s} {prov:11s} {slug:24s} {live:4d} live{said}{how}"))
+    if prov:
+        return dict(rec, status="empty", settled=True, line=(
+            f"  EMPTY  {name[:34]:36s} {prov:11s} {slug:24s}    0 live"))
+    if rec["mismatch"]:
+        m = rec["mismatch"][0]
+        more = f" (+{len(rec['mismatch']) - 1} more)" if len(rec["mismatch"]) > 1 else ""
+        return dict(rec, status="mismatch", settled=False, line=(
+            f"  MISMATCH {name[:32]:34s} {m['provider']}/{m['slug']} {m['why']}"
+            + (f": {m['stated']!r}" if m.get("stated") else "") + more
+            + ". NOT this employer's board; not settled"))
+    if blind:
+        return dict(rec, status="unchecked", settled=False, line=(
+            f"  ?????  {name[:34]:36s} nothing found, but {', '.join(blind)} "
+            f"never answered. NOT settled; re-run this one alone."))
+    if gap:
+        return dict(rec, status="none*", settled=False, line=(
+            f"  none*  {name[:34]:36s} nothing on the {len(PROVIDERS) - len(gap)} providers "
+            f"reachable this run; {', '.join(gap)} blocked, so NOT settled"))
+    return dict(rec, status="none", settled=True, line=(
+        f"  none   {name[:34]:36s} no public board on any of "
+        f"{len(PROVIDERS)} providers, all of which answered"))
+
+
+def json_report(rows, blocked, url_rows=None):
+    """The --json document. `rows` holds every company with its status, `settled` flag and
+    blocked set; the per-bucket lists stay for older readers, and `none` holds ONLY settled
+    absence, with the blocked-provider rows in `none_unsettled`."""
+    pick = lambda st: [r for r in rows if r["status"] == st]  # noqa: E731
+    brief = lambda r: dict(company=r["company"], provider=r["provider"], slug=r["slug"],  # noqa: E731
+                           live=r["live"], stated=r["stated"], seeded=r["seeded"])
+    return {
+        "rows": [{k: v for k, v in r.items() if k != "line"} for r in rows],
+        "found": [brief(r) for r in pick("board")],
+        "check": [brief(r) for r in pick("check")],
+        "empty": [dict(company=r["company"], provider=r["provider"], slug=r["slug"])
+                  for r in pick("empty")],
+        "mismatch": [dict(company=r["company"], rejected=r["mismatch"]) for r in pick("mismatch")],
+        "none": [r["company"] for r in pick("none")],
+        "none_unsettled": [dict(company=r["company"], blocked=r["blocked"]) for r in pick("none*")],
+        "unchecked": [r["company"] for r in pick("unchecked")],
+        "coverage_gap": {"blocked": sorted(blocked), "strike_limit": _STRIKE_LIMIT,
+                         "rule": "a provider blocked or rate-limited for a company never settles "
+                                 "absence; every row it touched has settled=false"},
+        "settled": sum(r["settled"] for r in rows), "unsettled": sum(not r["settled"] for r in rows),
+        **({"urls": url_rows} if url_rows else {})}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -691,12 +982,25 @@ def main():
                          "(repeatable); those boards cannot be guessed from a name")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--limit", type=int, default=0, help="stop after N companies")
+    ap.add_argument("--seed-boards", metavar="TSV",
+                    help="kind<TAB>slug<TAB>company boards already proven by a posting URL "
+                         "(vc-boards.py --boards-out writes it); a seeded board is asked first "
+                         "and wins over a name guess. With no names given, its companies are "
+                         "the names")
     if "--selftest" in sys.argv:
         return _selftest()
     a = ap.parse_args()
+    seeds = {}
     names = a.names + (handoff_companies() if a.handoff else [])
+    if a.seed_boards:
+        seeds, seed_cos, skipped = read_seeds(a.seed_boards)
+        if skipped:
+            print(f"--seed-boards: {skipped} line(s) skipped (not kind<TAB>slug<TAB>company, or "
+                  f"a kind this tool does not probe)", file=sys.stderr)
+        if not names:
+            names = seed_cos
     if not names and not a.url:
-        ap.error("give company names, --url or --handoff")
+        ap.error("give company names, --url, --handoff or --seed-boards")
     if a.limit:
         names = names[:a.limit]
 
@@ -712,9 +1016,9 @@ def main():
             print_url_entries(url_rows)
         return 0
 
-    found, empty, none_, unchecked, check = [], [], [], [], []
+    rows = []
     for i, n in enumerate(names, 1):
-        prov, slug, live, dirty = probe(n)
+        prov, slug, live, dirty, info = probe(n, seeds)
         # Absence is only evidence from a provider that 404s for an unknown account.
         # Workable and Breezy answer 200 for anything, so their being rate-limited costs
         # nothing: they could not have proven absence even if they had answered.
@@ -729,57 +1033,35 @@ def main():
         # company alone is a transient miss and is worth re-running. Separating them is
         # what keeps the run useful when one provider is down: the four that answered still
         # settle the question they can settle, and the gap is stated once at the end.
-        blind = sorted(dirty - _BLOCKED)
-        gap = sorted(dirty & _BLOCKED)
-        if prov and live and generic_slug(n, slug):
-            check.append((n, prov, slug, live))
-            line = (f"  CHECK  {n[:34]:36s} {prov:11s} {slug:24s} {live:4d} live  "
-                    f"(one bare word: open the board and confirm the employer)")
-        elif prov and live:
-            found.append((n, prov, slug, live))
-            line = f"  BOARD  {n[:34]:36s} {prov:11s} {slug:24s} {live:4d} live"
-        elif prov:
-            empty.append((n, prov, slug))
-            line = f"  EMPTY  {n[:34]:36s} {prov:11s} {slug:24s}    0 live"
-        elif blind:
-            unchecked.append(n)
-            line = (f"  ?????  {n[:34]:36s} nothing found, but {', '.join(blind)} "
-                    f"never answered. NOT settled; re-run this one alone.")
-        elif gap:
-            none_.append(n)
-            line = (f"  none*  {n[:34]:36s} no board on the "
-                    f"{len(PROVIDERS) - len(gap)} providers reachable this run")
-        else:
-            none_.append(n)
-            line = (f"  none   {n[:34]:36s} no public board on any of "
-                    f"{len(PROVIDERS)} providers, all of which answered")
+        # Settled versus unsettled is decided in classify(), which both outputs print.
+        r = classify(n, prov, slug, live, dirty, info, _BLOCKED)
+        rows.append(r)
         if not a.json:
-            print(line, flush=True)
+            print(r["line"], flush=True)
 
     if a.json:
-        print(json.dumps({
-            "found": [dict(company=c, provider=p, slug=s, live=n) for c, p, s, n in found],
-            "check": [dict(company=c, provider=p, slug=s, live=n) for c, p, s, n in check],
-            "empty": [dict(company=c, provider=p, slug=s) for c, p, s in empty],
-            "none": none_, "unchecked": unchecked,
-            **({"urls": url_rows} if url_rows else {})}, indent=1))
+        print(json.dumps(json_report(rows, _BLOCKED, url_rows), indent=1))
         return 0
-    print(f"\n{len(found)} convertible, {len(check)} to confirm by hand, "
-          f"{len(empty)} board exists but empty, "
-          f"{len(none_)} no board on the providers tried, {len(unchecked)} NOT CHECKED "
+    count = lambda st: sum(r["status"] == st for r in rows)  # noqa: E731
+    print(f"\n{count('board')} convertible, {count('check')} to confirm by hand, "
+          f"{count('empty')} board exists but empty, {count('mismatch')} only another "
+          f"company's board found, {count('none')} no board (settled), {count('none*')} none* "
+          f"(NOT settled: a provider was blocked), {count('unchecked')} NOT CHECKED "
           f"(rate-limited; re-run those individually)")
     if _BLOCKED:
         print(f"\n  COVERAGE GAP: {', '.join(sorted(_BLOCKED))} blocked this entire run "
-              f"after {_STRIKE_LIMIT} consecutive failures, so rows marked none* were "
-              f"settled without it.\n  Re-run those against that provider later; a WAF "
+              f"after {_STRIKE_LIMIT} consecutive failures, so rows marked none* are NOT "
+              f"settled.\n  Re-run those against that provider later; a WAF "
               f"block does not decay inside one run.")
-    for title, rows in (("Add these to portals.yml:", found),
-                        ("Confirm the employer before adding (a one-word slug can be another "
-                         "company's board):", check)):
-        if not rows:
+    found = [(r["company"], r["provider"], r["slug"], r["live"]) for r in rows if r["status"] == "board"]
+    check = [(r["company"], r["provider"], r["slug"], r["live"]) for r in rows if r["status"] == "check"]
+    for title, picked in (("Add these to portals.yml:", found),
+                          ("Confirm the employer before adding (a one-word slug can be another "
+                           "company's board):", check)):
+        if not picked:
             continue
         print("\n" + title)
-        for c, p, s, n in rows:
+        for c, p, s, n in picked:
             url = {"ashby": f"https://jobs.ashbyhq.com/{s}",
                    # Same board URL; the label records that the jobs came from the page
                    # rather than the posting API, because a scan adapter has to know to
@@ -878,7 +1160,7 @@ def _selftest():
     WD = "https://{}.myworkdayjobs.com"
     URLS = [
         ("https://target.wd5.myworkdayjobs.com/en-US/targetcareers/job/"
-         "Lead-ML-Engineer_R0000476991",
+         "Lead-ML-Engineer_R0424242226",
          (WD.format("target.wd5") + "/targetcareers",
           WD.format("target.wd5") + "/wday/cxs/target/targetcareers/jobs"),
          "a locale before the site is stripped"),
@@ -1065,19 +1347,126 @@ def _selftest():
     globals().update(_MIN_INTERVAL=0)
     try:
         globals()["get"] = fake_get({"smartrecruiters": (200, "<html>blocked</html>")})
-        _p, _s, _n, dirty = probe("Zyxwvut")
+        _p, _s, _n, dirty, _i = probe("Zyxwvut")
         if "smartrecruiters" not in dirty:
             bad += 1
             print(f"  FAIL an unread SmartRecruiters answer must leave the company unsettled, "
                   f"got dirty={dirty}")
         globals()["get"] = fake_get({"greenhouse": (200, json.dumps({"jobs": [{}], "": 9000000}))})
-        _p, _s, n, _d = probe("Zyxwvut")
+        _p, _s, n, _d, _i = probe("Zyxwvut")
         if n != 1:
             bad += 1
             print(f"  FAIL a provider with no count field read {n} postings from one")
+
+        # A board whose own stated company is someone else is a MISMATCH, never a board.
+        # Greenhouse `acme` is Acme Animal Hospital.
+        vet = json.dumps({"jobs": [{"title": "DVM Externship",
+                                    "company_name": "Acme Animal Hospital"}]})
+        globals()["get"] = fake_get({"boards-api.greenhouse.io/v1/boards/acme/": (200, vet)})
+        p, s, n, d, i = probe("Acme")
+        r = classify("Acme", p, s, n, d, i, set())
+        if r["status"] != "mismatch" or r["settled"] or "Animal Hospital" not in r["line"]:
+            bad += 1
+            print(f"  FAIL a board stating another company must be a mismatch: {r['status']} "
+                  f"{r['line']}")
+        # A board holding only test postings is no employer's (SmartRecruiters bigcommerce).
+        tests = json.dumps({"content": [{"name": "Example Test Job", "company": {"name": "Bigcommerce"}},
+                                        {"name": "Test Job 2", "company": {"name": "Bigcommerce"}}],
+                            "totalFound": 2})
+        globals()["get"] = fake_get({"companies/bigcommerce/": (200, tests)})
+        p, s, n, d, i = probe("BigCommerce")
+        if p or not i["mismatch"] or "test" not in i["mismatch"][0]["why"]:
+            bad += 1
+            print(f"  FAIL a test-only board must be rejected, got {p}/{s} {i['mismatch']}")
+        # A seeded board, proven by a posting URL, wins over a name guess that also answers.
+        jobs = json.dumps({"jobs": [{"title": "AI Engineer", "company_name": "Acme Robotics"}]})
+        globals()["get"] = fake_get({"api.lever.co/v0/postings/acme-bots": (200, json.dumps(
+                                         [{"text": "Staff AI Engineer"}])),
+                                     "boards/acmerobotics/": (200, jobs)})
+        p, s, n, d, i = probe("Acme Robotics", {company_key("Acme Robotics"): [("lever", "acme-bots")]})
+        if (p, s, n) != ("lever", "acme-bots", 1) or not classify(
+                "Acme Robotics", p, s, n, d, i, set())["seeded"]:
+            bad += 1
+            print(f"  FAIL a seeded board must win over a name guess, got {p}/{s} {n}")
+        # A seed that FAILED proves nothing: the probe finding the same slug on another
+        # provider is still a guess.
+        prior_get = globals()["get"]
+        globals()["get"] = fake_get({"boards-api.greenhouse.io/v1/boards/acmebots/": (404, "{}"),
+                                     "api.lever.co/v0/postings/acmebots": (200, json.dumps(
+                                         [{"text": "Staff AI Engineer"}]))})
+        p, s, n, d, i = probe("Acmebots", {company_key("Acmebots"): [("greenhouse", "acmebots")]})
+        if p == "lever" and classify("Acmebots", p, s, n, d, i, set())["seeded"]:
+            bad += 1
+            print("  FAIL a failed seed must not prove a board another provider answered")
+        globals()["get"] = prior_get
+        p, s, n, d, i = probe("Acme Robotics")
+        if (p, s) != ("greenhouse", "acmerobotics"):
+            bad += 1
+            print(f"  FAIL without a seed the name guess still finds its board, got {p}/{s}")
     finally:
         globals().update(get=real_get, _MIN_INTERVAL=real_gap)
         _STRIKES.clear()
+
+    # The board's stated name against the employer: only disagreement settles anything.
+    AGREE = [("Acme", "Acme Animal Hospital", False), ("Umbrella", "Umbrella Garage Doors", False),
+             ("Relay", "Relay Technologies", True), ("Gong", "GONG!", True),
+             ("BigCommerce", "Bigcommerce", True), ("Meta", "Meta Platforms, Inc.", True),
+             ("Whatnot \u2014 Marina del Rey / Remote (AI Dev Tools)", "Whatnot", True),
+             ("Globex | Enabling Everyone to Build Things", "Globex", True),
+             ("Applied Medical", "Applied Intuition", False), ("Acme", None, None), ("Acme", "  ", None),
+             ("Anduril Industries", "Anduril", True),
+             ("Acme Clean Technology", "Acme Animal Hospital", False)]
+    for name, stated, want in AGREE:
+        if name_agrees(name, stated) is not want:
+            bad += 1
+            print(f"  FAIL name_agrees({name!r}, {stated!r}) -> {name_agrees(name, stated)}, want {want}")
+    for prov, d, want in (("greenhouse", {"jobs": [{"company_name": "Anthropic"}]}, "Anthropic"),
+                          ("smartrecruiters", {"content": [{"company": {"name": "GONG!"}}]}, "GONG!"),
+                          ("workable", {"name": "Panorama Education", "jobs": []}, "Panorama Education"),
+                          ("breezy", [{"company": {"name": "AGBO"}}], "AGBO"),
+                          ("lever", [{"text": "x"}], None)):
+        if stated_name(prov, d) != want:
+            bad += 1
+            print(f"  FAIL stated_name({prov}) -> {stated_name(prov, d)!r}, want {want!r}")
+    # A pipe-joined tagline and an accent must not become part of the company's slugs.
+    if slugs("Globex | Enabling Everyone to Build Things")[0] != "globex":
+        bad += 1
+        print(f"  FAIL a portfolio tagline after a pipe leaked into the slugs: "
+              f"{slugs('Globex | Enabling Everyone to Build Things')}")
+
+    # --seed-boards reads vc-boards.py's --boards-out format and skips what it cannot route.
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, encoding="utf-8") as fh:
+        fh.write("gh\tglobex\tGlobex | Enabling Everyone to Build Things\n"
+                 "ab\tinitech-labs\tInitech\nxx\twhat\tUnknown Kind Co\nbroken line\n"
+                 "lv\tacme-bots\tAcme Robotics\ngh\tacmerobotics\tAcme Robotics\n")
+    try:
+        sd, order, skipped = read_seeds(fh.name)
+    finally:
+        os.unlink(fh.name)
+    if (sd.get("globex") != [("greenhouse", "globex")]
+            or sd.get(company_key("Acme Robotics")) != [("lever", "acme-bots"), ("greenhouse", "acmerobotics")]
+            or skipped != 2 or len(order) != 3):
+        bad += 1
+        print(f"  FAIL read_seeds -> {sd}, order {order}, skipped {skipped}")
+
+    # Settled versus unsettled, the rule the text mode states and the JSON used to drop: a
+    # provider blocked for the run never settles absence (72 false "none" on 2026-11-11).
+    gap = classify("Zyx Corp", None, None, None, {"workable"}, {}, {"workable"})
+    clean = classify("Zyx Corp", None, None, None, set(), {}, {"workable"})
+    blind = classify("Zyx Corp", None, None, None, {"breezy"}, {}, {"workable"})
+    doc = json_report([gap, clean, blind], {"workable"})
+    want = [("none*", False, ["workable"]), ("none", True, []), ("unchecked", False, [])]
+    got = [(r["status"], r["settled"], r["blocked"]) for r in (gap, clean, blind)]
+    if got != want:
+        bad += 1
+        print(f"  FAIL classify settled rule -> {got}, want {want}")
+    if (doc["none"] != ["Zyx Corp"] or doc["none_unsettled"] != [{"company": "Zyx Corp",
+                                                                  "blocked": ["workable"]}]
+            or doc["coverage_gap"]["blocked"] != ["workable"] or doc["unsettled"] != 2
+            or [r["settled"] for r in doc["rows"]] != [False, True, False]):
+        bad += 1
+        print(f"  FAIL --json must keep none* apart from none and carry the gap: {doc}")
     named = confirm(sr, fetch=sfetch(200, {"content": [{"company": mattel}], "totalFound": 334}))
     if (named.get("careers_url"), named.get("live")) != (
             "https://jobs.smartrecruiters.com/MattelInc", 334):
@@ -1085,7 +1474,8 @@ def _selftest():
         print(f"  FAIL SmartRecruiters must print the API's own id and totalFound: {named}")
 
     print(f"find-ats selftest: {len(OWNS)} ownership cases + {len(URLS)} url cases + "
-          f"{len(VERDICTS) + 4} verdict cases + 2 tracked + 2 probe cases + slug, provider "
+          f"{len(VERDICTS) + 4} verdict cases + 2 tracked + 6 probe cases + "
+          f"{len(AGREE)} stated-name cases + seed, settled/unsettled, slug, provider "
           f"and status rules, "
           f"{bad} failure(s)")
     return 1 if bad else 0

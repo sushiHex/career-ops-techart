@@ -114,6 +114,35 @@ def tracker_rows(path=None):
     return out
 
 
+# THE TRACKER ROLE CELL carries a requisition id beside the title, "Staff AI Engineer
+# (1234567)", and a board shows the bare title. scan.mjs strips that id before comparing
+# titles with ROLE_ID_TOKEN_SRC from req-id-core.mjs; the Python sweeps compared the raw
+# cell, so a sweep printed an already-tracked row as new. This is a HAND
+# PORT of that token, composed with workday-sweep's REQ_ID (itself the asserted port of
+# REQ_ID_SRC) rather than restating it; yc-jobs --selftest asserts the composed source
+# equals req-id-core.mjs character for character.
+ROLE_ID_EXTRA = r"(?<![A-Za-z0-9])(?:REQ[-_ ]?\d{4,}|P\d{5,}|\d{5,})(?![A-Za-z0-9])"
+ROLE_ID_SUFFIX = r"(?:-\d{1,2}(?![A-Za-z0-9]))?"
+
+
+@functools.lru_cache(None)
+def role_id_token():
+    """(source, paren-with-id regex, bare-id regex), as scan.mjs ROLE_PAREN_WITH_ID and
+    ROLE_BARE_ID build them."""
+    tok = "(?:(?:" + workday().REQ_ID.pattern + "|" + ROLE_ID_EXTRA + ")" + ROLE_ID_SUFFIX + ")"
+    return tok, re.compile(r"\((?=[^)]*" + tok + r")[^)]*\)", re.I), re.compile(tok, re.I)
+
+
+def role_without_ids(title):
+    """A role cell with its requisition ids removed, as scan.mjs canonicalRole() removes
+    them: a parenthetical that CONTAINS an id goes whole ("(Industrial Engineering,
+    JR2878530)"), then any bare id. "(Rigging)" and "(Robotics)" stay, since the old prefix
+    rule that stripped them merged titles differing in exactly that word."""
+    _, paren, bare = role_id_token()
+    t = bare.sub(" ", paren.sub(" ", title or ""))
+    return re.sub(r"[\s,;:/|-]+$", "", re.sub(r"\s+", " ", t)).strip()
+
+
 def tracker_companies(rows=None):
     """lower company -> (rows, best final score)."""
     out = {}

@@ -108,11 +108,36 @@ pass costs one line of triage, so when the text does not settle the question the
 
 1. **Options.** A posting has one or more options (split at `|`, `;`, `·`, `•`, a new line,
    or given as a list). It passes if any option passes, is `unknown` if any is unknown, and
-   fails only when every option fails. An option that is only a work arrangement ("Hybrid",
-   "Onsite") names no place and is dropped like a placeholder. An exclusion standing in an
-   option of its own ("US Remote; excluding CA, NY") applies to the posting's remote
-   options, and a bare "Remote" beside options that are all foreign is `unknown`: it could
-   be that country's.
+   fails only when every option fails. An option that is only a work arrangement
+   ("Hybrid", "Onsite") names no place and is dropped like a "5 Locations" placeholder. An
+   exclusion standing in an option of its own ("US Remote; excluding CA, NY") applies to the
+   posting's remote options.
+
+   **A bare "Remote" takes its scope from the options beside it.** When every other option
+   is a place the candidate cannot reach, the bare "Remote" is `unknown`, not remote-US:
+   it may be remote from that place. "Cannot reach" means a non-US place, or a US place
+   that names only states the policy does not reach and no commute place ("Utah | Remote",
+   "Lehi, UT | Remote", "Remote | Europe | Washington, DC"). It stays remote-US when any
+   neighbour is reachable (a commute place, a home-state place such as "San Francisco, CA
+   | Remote" for a California home), is a bare country ("Utah | United States | Remote"),
+   or passes on its own, and of course when the remote option names the US itself
+   ("Menlo Park, CA | Remote, US"). A country written inside a place's address ("Utah,
+   United States") is part of that place, not a US-wide offer. A state named only as a trip,
+   an office or a preference ("Remote | travel to Utah", "Utah preferred") or inside an
+   exclusion names no place of work and does not count. Only a bare "Remote" that would
+   PASS is questioned; one a dangling exclusion already failed ("Remote | excluding CA |
+   Utah") keeps its `fail`. A remote option scoped elsewhere is a neighbour like any other,
+   so "Remote | US, UT, Remote" is `unknown` too. It is `unknown` and never
+   `fail`, because the text does not settle it, and its kind is `ambiguous`, so the ATS
+   isRemote flag (which says remote, not where) does not lift it. The rule is relative to
+   the policy: "San Francisco, CA | Remote" is a question for a Texas home and, with no
+   home state, so is every state-placed one, matching how state-scoped remote is treated
+   in step 5. Known limit: a city written with no state ("Seattle | Remote") names no
+   state and so is not evidence of elsewhere; the bare "Remote" beside it still passes.
+
+   This rule lives in the two engines (`decide()` and `decideLocations()`, identically),
+   not in the grammar: it combines OPTIONS and depends on what the policy reaches, while
+   every grammar pattern reads the text of one option before any policy is applied.
 2. **States become tokens first.** Every state the text names is replaced by a token such as
    `<TX>` before any pattern reads it, so a code can never be mistaken for a word. A name
    counts unless it is part of a city name ("New York City", "Kansas City", "Washington,

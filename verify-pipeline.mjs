@@ -133,7 +133,7 @@ if (brokenReports === 0) ok('All report links valid');
 // present. Dead rows are exempt: they are already out.
 // Warning rather than error: this is a pre-existing backlog, and a permanently
 // red suite is one nobody reads. It still names every affected row.
-const DEAD_FOR_URL = new Set(['Rejected', 'Discarded', 'SKIP']);
+const DEAD_FOR_URL = new Set(['Rejected', 'Discarded', 'Closed', 'SKIP']);
 let badUrls = 0;
 for (const e of entries) {
   if (DEAD_FOR_URL.has(e.status)) continue;

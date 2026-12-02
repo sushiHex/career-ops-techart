@@ -55,7 +55,7 @@ const { has, value: val } = guardArgs({
 const TRACKER = join('data', 'applications.md');
 const REPORTS = 'reports';
 const THRESHOLD = parseFloat(val('--threshold', '4.0'));
-const DEAD = new Set(['Rejected', 'Discarded', 'SKIP']);
+const DEAD = new Set(['Rejected', 'Discarded', 'Closed', 'SKIP']);
 
 if (!existsSync(TRACKER)) {
   console.log('no tracker at data/applications.md — nothing to recompute');

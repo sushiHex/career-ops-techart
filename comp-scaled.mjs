@@ -59,7 +59,7 @@ if (!(FLOOR > 0)) {
   process.exit(0);
 }
 
-const DEAD = new Set(['Rejected', 'Discarded', 'SKIP']);
+const DEAD = new Set(['Rejected', 'Discarded', 'Closed', 'SKIP']);
 const rows = [];
 for (const row of trackerRows(readFileSync(join('data', 'applications.md'), 'utf-8').split('\n'))) {
   if (DEAD.has(row.status)) continue;

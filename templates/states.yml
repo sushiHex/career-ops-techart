@@ -49,6 +49,12 @@ states:
     description: Discarded by candidate or offer closed
     dashboard_group: discarded
 
+  - id: closed
+    label: Closed
+    aliases: [posting closed]
+    description: Posting taken down before the candidate applied; distinct from Discarded, which is the candidate's own decision
+    dashboard_group: closed
+
   - id: skip
     label: SKIP
     aliases: [no_aplicar, no aplicar, skip, monitor]
