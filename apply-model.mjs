@@ -229,7 +229,7 @@ copyFileSync(TRACKER, TRACKER + '.bak');
 writeFileSync(TRACKER, out.join('\n'), 'utf-8');
 function writeModelScores() {
   writeFileSync(join('data', 'model-scores.json'), JSON.stringify(Object.fromEntries(
-    scored.map(x => [x.path.replace(/\\/g, '/'), {...x,
+    scored.filter(x => INCLUDE_CLOSED || !x.dead).map(x => [x.path.replace(/\\/g, '/'), {...x,
       reportHash: createHash('sha256').update(readFileSync(x.path)).digest('hex')}])
   ), null, 2) + '\n', 'utf-8');
 }
@@ -241,6 +241,9 @@ if (!REPORTS) process.exit(0);
 // Annotate each report with the model output, preserving the pre-model score.
 let touched = 0, refreshed = 0;
 for (const x of scored) {
+  // A closed row's report is history, exactly like its tracker cell: left as recorded
+  // unless --include-closed, so the two never disagree (review, PR 6).
+  if (x.dead && !INCLUDE_CLOSED) continue;
   let text = readFileSync(x.path, 'utf-8');
   const m = text.match(/^([ \t]*)global(?:_score)?:\s*([\d.]+)/m);
   if (!m) continue;

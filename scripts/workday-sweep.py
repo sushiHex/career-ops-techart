@@ -603,8 +603,13 @@ def sweep(entry, min_lane=2, pages=150, quiet=False, keep_all=False,
         if (row and row["live"] is True and not row["tracked"] and row["verdict"] == "pass"
                 and age > ACTIONABLE_MAX_AGE_S):
             newer, _ = detail_aged(base, ep, listed, max_age=ACTIONABLE_MAX_AGE_S)
-            if newer:
-                row = build(ep, newer, listed, 0)
+            if not newer:
+                # The re-read failed (a refusal, most likely). The stale record cannot
+                # stand in for it: kept, it printed as actionable AND let the tenant count
+                # as a complete read, which cleared the cool-down just set (review, PR 6).
+                unread.append(listed or ep)
+                continue
+            row = build(ep, newer, listed, 0)
         if row:
             unsure += row["live"] is None
             rows.append(row)
@@ -625,7 +630,8 @@ def _row(entry, known, gaps, min_lane, keep_all, terms, ep, info, listed, age):
     The first six arguments are fixed for a whole tenant; sweep() binds them once."""
     label = entry["label"]
     title, body_txt, lane = score_detail(info, listed)
-    if lane < min_lane and not keep_all:
+    # min_lane is None when no lane vocabulary is configured: every title passes.
+    if min_lane is not None and lane < min_lane and not keep_all:
         return None
     if terms and not any(t.lower() in (title + " " + body_txt).lower() for t in terms):
         return None
@@ -1329,10 +1335,14 @@ def _selftest():
         rec = {"title": "Agentic AI Engineer", "location": "US, CA, Remote",
                "jobDescription": "Build agent evaluation harnesses. " * 5}
 
+        refuse = {"detail": False}
+
         def _t(url, data=None):
             asked.append(url)
             if url.endswith("/jobs"):
                 return True, 200, {"total": 1, "jobPostings": [{"title": rec["title"], "externalPath": ep}]}
+            if refuse["detail"]:
+                return False, 429, None
             return True, 200, {"jobPostingInfo": {**rec, "canApply": False}}
 
         GATE = _workday_gate.Gate(_t, state_path=os.path.join(d, "s.json"),
@@ -1357,6 +1367,30 @@ def _selftest():
             if [u for u in asked if u.endswith(ep)] or not got or got[0]["live"] is not True:
                 bad += 1
                 print("  FAIL a record read today must be reused, not fetched again")
+            # A failed re-read leaves the posting UNREAD: the stale row neither prints as
+            # actionable nor lets the tenant count as complete (review, PR 6).
+            GATE.store(ent["base"] + ep, rec["title"], {**rec, "canApply": True})
+            clock["t"] += 2 * 86400
+            refuse["detail"] = True
+            notes = []
+            got, _ = sweep(ent, min_lane=-99, quiet=True, caveats=notes)
+            if got or not notes or notes[0]["unread"] != 1 or outcome(notes[0]) == "complete":
+                bad += 1
+                print(f"  FAIL a failed re-read must be unread, not a stale actionable row: "
+                      f"{len(got)} row(s), caveat {notes[:1]}")
+            # No lane vocabulary: min_lane is None and every title passes, never a TypeError.
+            clock["t"] += 1
+            refuse["detail"] = False
+            GATE.tripped.clear()
+            GATE.state.clear()
+            try:
+                got, _ = sweep(ent, min_lane=None, quiet=True)
+                if len(got) != 1:
+                    bad += 1
+                    print(f"  FAIL min_lane None must pass every title, got {len(got)} row(s)")
+            except TypeError as exc:
+                bad += 1
+                print(f"  FAIL min_lane None raised {exc}")
         finally:
             _prep.location_verdict = real_verdict
             GATE.close()
